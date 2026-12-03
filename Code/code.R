@@ -614,11 +614,11 @@ for (v in c("age_group", "sex", "period")) {
          width = 6, height = 5, bg = "white")
 }
 
----------------------------------------------------------------
+# ------------------------------------------------------------------------------------------------
 # Part 2: BMI en log-hs-CRP, gecorrigeerd voor leeftijd en cotinine, met interactie BMI x geslacht
 # Werkmap: zet die via een RStudio-project of setwd() op de projectmap (met de submap data/)
----------------------------------------------------------------
-  
+# ------------------------------------------------------------------------------------------------
+
 library(tidyverse)
 dir.create("out", showWarnings = FALSE)
 
@@ -627,7 +627,8 @@ col_sex <- c(man = "#0072B2", vrouw = "#D55E00")   # zelfde kleuren als in Part 
 # ---------------------------------------------------------------
 # 4.1 Selectie van personen
 # ---------------------------------------------------------------
-dat <- read_csv("data/NHANES_merged.csv", guess_max = 20000)
+setwd("~/Documents/GitHub/LSABD-")
+dat <- read_csv("data/NHANES_20212023_merged_filtered 1.csv", guess_max = 20000)
 
 sel <- dat |>
   select(SEQN, RIAGENDR, RIDAGEYR, BMXBMI, LBXHSCRP, LBXCOT, LBDCOTLC, WTPH2YR_HSCRP_L)
@@ -653,7 +654,7 @@ d <- sel |>
          age     = RIDAGEYR,
          bmi     = BMXBMI,
          log_crp = log(LBXHSCRP),          # natuurlijke log
-         log_cot = log10(LBXCOT))          # log10
+         log_cot = log(LBXCOT))           # natuurlijke log
 
 table(d$sex)
 sum(d$LBXHSCRP > 10)       # personen met CRP > 10 mg/L (mogelijk acute infectie)
@@ -682,9 +683,9 @@ lang <- bind_rows(
   d |> transmute(waarde = LBXHSCRP, panel = "hs-CRP (mg/L)"),
   d |> transmute(waarde = log_crp,  panel = "log hs-CRP"),
   d |> transmute(waarde = LBXCOT,   panel = "cotinine (ng/mL)"),
-  d |> transmute(waarde = log_cot,  panel = "log10 cotinine")) |>
+  d |> transmute(waarde = log_cot,  panel = "log cotinine")) |>
   mutate(panel = factor(panel, levels = c("hs-CRP (mg/L)", "log hs-CRP",
-                                          "cotinine (ng/mL)", "log10 cotinine")))
+                                          "cotinine (ng/mL)", "log cotinine")))
 p_dist <- ggplot(lang, aes(waarde)) +
   geom_histogram(bins = 40, fill = "grey60", colour = "white") +
   facet_wrap(~ panel, scales = "free", ncol = 2) +
@@ -771,12 +772,29 @@ gevoeligheid <- bind_rows(
 gevoeligheid
 write_csv(gevoeligheid, "out/part2_gevoeligheid.csv")
 
+# BMI-helling zonder CRP > 10 mg/L: bij mannen (referentie) en bij vrouwen
+b_acuut <- coef(m_geen_acuut)
+b_acuut["bmi"]                                 # helling mannen
+b_acuut["bmi"] + b_acuut["bmi:sexvrouw"]       # helling vrouwen
+
 # ---------------------------------------------------------------
 # 4.8 Figuur: log-CRP tegen BMI, per geslacht
 # ---------------------------------------------------------------
-p_main <- ggplot(d, aes(bmi, log_crp, colour = sex, fill = sex)) +
-  geom_point(alpha = 0.12, size = 0.8) +
-  geom_smooth(method = "lm", formula = y ~ x, linewidth = 1.2) +
+# voorspelde lijnen van het hoofdmodel, bij gemiddelde leeftijd en gemiddelde log cotinine
+nieuw <- d |>
+  group_by(sex) |>
+  reframe(bmi = seq(min(bmi), max(bmi), length.out = 100)) |>     # per geslacht binnen het gemeten BMI-bereik
+  mutate(age = mean(d$age), log_cot = mean(d$log_cot))
+voorspel <- predict(model, newdata = nieuw, se.fit = TRUE)
+nieuw <- nieuw |>
+  mutate(fit  = voorspel$fit,
+         laag = fit - 1.96 * voorspel$se.fit,
+         hoog = fit + 1.96 * voorspel$se.fit)
+
+p_main <- ggplot() +
+  geom_point(data = d, aes(bmi, log_crp, colour = sex), alpha = 0.12, size = 0.8) +
+  geom_ribbon(data = nieuw, aes(bmi, ymin = laag, ymax = hoog, fill = sex), alpha = 0.3) +
+  geom_line(data = nieuw, aes(bmi, fit, colour = sex), linewidth = 1.2) +
   scale_colour_manual(values = col_sex, name = NULL) +
   scale_fill_manual(values = col_sex, name = NULL) +
   labs(x = "BMI (kg/m2)", y = "log hs-CRP") +
@@ -791,3 +809,148 @@ p_slope <- ggplot(hellingen, aes(helling, sex, colour = sex)) +
   labs(x = "toename van log hs-CRP per BMI-punt (95% BI)", y = NULL) +
   theme_minimal(base_size = 12)
 ggsave("out/fig4_hellingen.png", p_slope, width = 6, height = 2.6, dpi = 150, bg = "white")
+
+# -------------------------------------------------------------------------------------------------
+# Part 3: multiple testing. Contrast: obesitas (BMI >= 30) tegenover geen obesitas (BMI < 30).
+# Per labvariabele een lineair model, gecorrigeerd voor leeftijd en geslacht, daarna BH-correctie.
+# Vereist: out/nhanes_clean_not_imputed.csv (uit step2_preprocessing.R) en data/NHANES_merged.csv
+# Werkmap: de projectmap (met de submappen data/ en out/)
+# -------------------------------------------------------------------------------------------------
+
+library(tidyverse)     # ggrepel (voor de labels in de volcano plot): install.packages("ggrepel")
+dir.create("out", showWarnings = FALSE)
+
+# ---------------------------------------------------------------
+# 5.1 Data en keuze van de personen
+# ---------------------------------------------------------------
+clean    <- read_csv("out/nhanes_clean_not_imputed.csv", guess_max = 20000)   # gelogd en gestandaardiseerd, MET NA's
+raw      <- read_csv("data/NHANES_20212023_merged_filtered 1.csv", guess_max = 20000)
+codebook <- read_csv("data/NHANES_20212023_codebook_filtered 1.csv", locale = locale(encoding = "latin1"))
+
+# BMI, leeftijd en zwangerschap komen uit de ruwe data (in echte eenheden), want in 'clean' zijn ze gestandaardiseerd
+labels <- raw |> select(SEQN, bmi = BMXBMI, age = RIDAGEYR, zwanger = RIDEXPRG)
+
+dat <- clean |>
+  left_join(labels, by = "SEQN") |>
+  filter(age >= 18, !is.na(bmi), is.na(zwanger) | zwanger != 1) |>      # volwassenen met BMI, niet zwanger
+  mutate(obees = factor(if_else(bmi >= 30, "obees", "niet obees"), levels = c("niet obees", "obees")),
+         sex   = factor(RIAGENDR, levels = c(1, 2), labels = c("man", "vrouw")))
+
+selectie <- tibble(stap = c("Personen in de gepreprocesste dataset (Part 1)",
+                            "Volwassenen (>= 18 jaar)",
+                            "BMI gemeten",
+                            "Niet zwanger"),
+                   n = c(nrow(clean),
+                         sum(labels$age[match(clean$SEQN, labels$SEQN)] >= 18, na.rm = TRUE),
+                         sum(labels$age[match(clean$SEQN, labels$SEQN)] >= 18 &
+                               !is.na(labels$bmi[match(clean$SEQN, labels$SEQN)]), na.rm = TRUE),
+                         nrow(dat)))
+selectie
+write_csv(selectie, "out/part3_selectie.csv")
+table(dat$obees)
+table(dat$obees, dat$sex)
+
+# ---------------------------------------------------------------
+# 5.2 Welke kenmerken toetsen we?
+# ---------------------------------------------------------------
+n_uniek  <- sapply(clean, n_distinct, na.rm = TRUE)
+num_vars <- setdiff(names(clean)[n_uniek > 12 & sapply(clean, is.numeric)],
+                    c("SEQN", "WTMEC2YR", "SDMVSTRA", "SDMVPSU"))        # de 133 continue kenmerken
+lab_vars <- codebook |> filter(variable %in% num_vars, component == "Laboratory") |> pull(variable)
+lab_vars <- setdiff(lab_vars, c("PHAFSTHR", "PHAFSTMN"))                  # nuchtere tijd is geen biomerker
+length(lab_vars)
+
+# LABEL-ONAFHANKELIJKE FILTER: kijkt niet naar obees, enkel naar de kenmerken zelf
+n_waarden     <- colSums(!is.na(dat[lab_vars]))                           # aantal personen met een waarde
+aandeel_zelfde <- sapply(dat[lab_vars], function(v) { t <- table(v[!is.na(v)]); max(t) / sum(t) })
+filter_tabel <- tibble(variable = lab_vars, n = n_waarden, aandeel_zelfde = aandeel_zelfde) |>
+  mutate(behouden = n >= 0.5 * nrow(dat) & aandeel_zelfde <= 0.5)
+filter_tabel |> filter(!behouden)
+test_vars <- filter_tabel |> filter(behouden) |> pull(variable)
+length(test_vars)
+
+# ---------------------------------------------------------------
+# 5.3 Per kenmerk een lineair model: kenmerk ~ obees + leeftijd + geslacht
+# ---------------------------------------------------------------
+toets <- function(v) {
+  fit <- lm(dat[[v]] ~ obees + age + sex, data = dat)
+  s <- summary(fit)$coefficients["obeesobees", ]
+  ci <- confint(fit)["obeesobees", ]
+  tibble(variable = v, n = nobs(fit), effect = s[1], se = s[2], ci_laag = ci[1], ci_hoog = ci[2], p = s[4])
+}
+resultaat <- map_dfr(test_vars, toets)
+
+# ---------------------------------------------------------------
+# 5.4 Correctie voor meervoudig toetsen
+# ---------------------------------------------------------------
+resultaat <- resultaat |>
+  mutate(p_bonferroni = p.adjust(p, method = "bonferroni"),
+         q_bh         = p.adjust(p, method = "BH")) |>
+  left_join(codebook |> select(variable, label), by = "variable") |>
+  arrange(p)
+
+tel <- tibble(methode = c("ongecorrigeerd (p < 0,05)", "Bonferroni (< 0,05)", "Benjamini-Hochberg (q < 0,05)"),
+              aantal  = c(sum(resultaat$p < 0.05), sum(resultaat$p_bonferroni < 0.05), sum(resultaat$q_bh < 0.05)))
+tel
+nrow(resultaat)
+write_csv(resultaat, "out/part3_resultaten.csv")
+write_csv(tel, "out/part3_aantallen.csv")
+
+resultaat |> select(variable, label, effect, q_bh) |> head(15)
+
+# ---------------------------------------------------------------
+# 5.5 Figuur 1: histogram van de p-waarden
+# ---------------------------------------------------------------
+p_hist <- ggplot(resultaat, aes(p)) +
+  geom_histogram(breaks = seq(0, 1, 0.05), fill = "grey60", colour = "white") +
+  labs(x = "p-waarde", y = "aantal kenmerken") +
+  theme_minimal(base_size = 12)
+ggsave("out/fig5_pwaarden.png", p_hist, width = 6, height = 4, dpi = 150, bg = "white")
+
+# ---------------------------------------------------------------
+# 5.6 Figuur 2: volcano plot
+# ---------------------------------------------------------------
+grens_effect <- 0.2      # kleine maar relevante verschillen: 0,2 standaarddeviatie
+volcano <- resultaat |>
+  mutate(groep = case_when(q_bh < 0.05 & effect >  grens_effect ~ "hoger bij obesitas",
+                           q_bh < 0.05 & effect < -grens_effect ~ "lager bij obesitas",
+                           TRUE ~ "niet significant of klein effect"))
+kleuren <- c("hoger bij obesitas" = "#D55E00", "lager bij obesitas" = "#0072B2",
+             "niet significant of klein effect" = "grey70")
+p_volcano <- ggplot(volcano, aes(effect, -log10(p), colour = groep)) +
+  geom_point(size = 1.8) +
+  geom_hline(yintercept = -log10(max(volcano$p[volcano$q_bh < 0.05])), linetype = "dashed", colour = "grey40") +
+  geom_vline(xintercept = c(-grens_effect, grens_effect), linetype = "dotted", colour = "grey40") +
+  ggrepel::geom_text_repel(data = head(volcano, 12), aes(label = variable), size = 3, max.overlaps = Inf, show.legend = FALSE) +
+  scale_colour_manual(values = kleuren, name = NULL) +
+  labs(x = "verschil obees - niet obees (in standaarddeviaties, gecorrigeerd voor leeftijd en geslacht)",
+       y = "-log10(p-waarde)") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+ggsave("out/fig5_volcano.png", p_volcano, width = 8, height = 5.5, dpi = 150, bg = "white")
+table(volcano$groep)
+
+# ---------------------------------------------------------------
+# 5.7 Figuur 3: de 15 sterkste verschillen met 95%-betrouwbaarheidsinterval
+# ---------------------------------------------------------------
+top15 <- head(resultaat, 15) |> mutate(variable = fct_reorder(variable, effect))
+p_top <- ggplot(top15, aes(effect, variable)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_pointrange(aes(xmin = ci_laag, xmax = ci_hoog), colour = "#D55E00") +
+  labs(x = "verschil obees - niet obees (standaarddeviaties, 95% BI)", y = NULL) +
+  theme_minimal(base_size = 12)
+ggsave("out/fig5_top15.png", p_top, width = 7, height = 5, dpi = 150, bg = "white")
+
+# ---------------------------------------------------------------
+# 5.8 Controle met Part 2: CRP moet hoger zijn bij obesitas
+# ---------------------------------------------------------------
+resultaat |> filter(variable == "LBXHSCRP") |> select(variable, effect, ci_laag, ci_hoog, p, q_bh)
+
+# in echte eenheden: hoeveel keer hoger is hs-CRP bij obesitas (gecorrigeerd voor leeftijd en geslacht)?
+crp_raw <- raw |> select(SEQN, crp = LBXHSCRP)
+dat_crp <- dat |> select(SEQN, obees, age, sex) |> left_join(crp_raw, by = "SEQN")
+fit_crp <- lm(log10(crp) ~ obees + age + sex, data = dat_crp)
+10^coef(fit_crp)["obeesobees"]                 # factor waarmee CRP vermenigvuldigd wordt
+10^confint(fit_crp)["obeesobees", ]            # 95%-betrouwbaarheidsinterval van die factor
+
+
