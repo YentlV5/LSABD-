@@ -627,10 +627,11 @@ col_sex <- c(man = "#0072B2", vrouw = "#D55E00")   # zelfde kleuren als in Part 
 # ---------------------------------------------------------------
 # 4.1 Selectie van personen
 # ---------------------------------------------------------------
-dat <- read_csv("data/NHANES_merged.csv", guess_max = 20000)
+dat <- read_csv("data/NHANES_20212023_merged_filtered 1.csv", guess_max = 20000) 
 
-sel <- dat |>
-  select(SEQN, RIAGENDR, RIDAGEYR, BMXBMI, LBXHSCRP, LBXCOT, LBDCOTLC, WTPH2YR_HSCRP_L)
+sel <- dat |> 
+  
+  select(SEQN, RIAGENDR, RIDAGEYR, BMXBMI, LBXHSCRP, LBXCOT, LBDCOTLC, WTPH2YR_HSCRP_L) 
 
 stappen <- tibble(
   stap = c("Alle personen",
@@ -837,8 +838,8 @@ dir.create("out", showWarnings = FALSE)
 # ---------------------------------------------------------------
 # 5.1 Data en keuze van de personen
 # ---------------------------------------------------------------
-clean    <- read_csv("out/nhanes_clean_not_imputed.csv", guess_max = 20000)   # gelogd en gestandaardiseerd, MET NA's
-raw      <- read_csv("data/NHANES_20212023_merged_filtered 1.csv", guess_max = 20000)
+clean <- read_csv("out/nhanes_clean_not_imputed.csv", guess_max = 20000)   # gelogd en gestandaardiseerd, MET NA's
+raw   <- read_csv("data/NHANES_20212023_merged_filtered 1.csv", guess_max = 20000)
 codebook <- read_csv("data/NHANES_20212023_codebook_filtered 1.csv", locale = locale(encoding = "latin1"))
 
 # BMI, leeftijd en zwangerschap komen uit de ruwe data (in echte eenheden), want in 'clean' zijn ze gestandaardiseerd
@@ -874,6 +875,15 @@ lab_vars <- codebook |> filter(variable %in% num_vars, component == "Laboratory"
 lab_vars <- setdiff(lab_vars, c("PHAFSTHR", "PHAFSTMN"))                  # nuchtere tijd is geen biomerker
 length(lab_vars)
 
+# SI-varianten die in Part 1 aan de duplicatencontrole ontsnapten: in de ruwe data zijn ze afgerond,
+# daardoor bleef de correlatie met de conventionele versie onder de drempel van 0,999
+n_distinct(raw$LBDSGLSI, na.rm = TRUE); n_distinct(raw$LBXSGL, na.rm = TRUE)    # glucose: 29 tegenover 236 verschillende waarden
+n_distinct(raw$LBDSIRSI, na.rm = TRUE); n_distinct(raw$LBXSIR, na.rm = TRUE)    # ijzer: 47 tegenover 221
+cor(clean$LBXSGL, clean$LBDSGLSI, use = "pairwise.complete.obs")                # 0,973
+cor(clean$LBXSIR, clean$LBDSIRSI, use = "pairwise.complete.obs")                # 0,999
+lab_vars <- setdiff(lab_vars, c("LBDSGLSI", "LBDSIRSI"))   # de conventionele versies (LBXSGL en LBXSIR) blijven
+length(lab_vars)
+
 # LABEL-ONAFHANKELIJKE FILTER: kijkt niet naar obees, enkel naar de kenmerken zelf
 n_waarden     <- colSums(!is.na(dat[lab_vars]))                           # aantal personen met een waarde
 aandeel_zelfde <- sapply(dat[lab_vars], function(v) { t <- table(v[!is.na(v)]); max(t) / sum(t) })
@@ -882,6 +892,15 @@ filter_tabel <- tibble(variable = lab_vars, n = n_waarden, aandeel_zelfde = aand
 filter_tabel |> filter(!behouden)
 test_vars <- filter_tabel |> filter(behouden) |> pull(variable)
 length(test_vars)
+
+# glucose zelf (LBXSGL, mg/dL) wordt wel getoetst
+"LBXSGL" %in% test_vars
+
+# Controle: zitten er nog (bijna) dubbele kenmerken tussen de getoetste kenmerken? (|r| > 0,995)
+cm <- cor(dat[test_vars], use = "pairwise.complete.obs")
+cm[lower.tri(cm, diag = TRUE)] <- NA
+paren <- which(abs(cm) > 0.995, arr.ind = TRUE)
+tibble(kenmerk_1 = rownames(cm)[paren[, 1]], kenmerk_2 = colnames(cm)[paren[, 2]], r = round(cm[paren], 3))
 
 # ---------------------------------------------------------------
 # 5.3 Per kenmerk een lineair model: kenmerk ~ obees + leeftijd + geslacht
@@ -911,6 +930,17 @@ write_csv(resultaat, "out/part3_resultaten.csv")
 write_csv(tel, "out/part3_aantallen.csv")
 
 resultaat |> select(variable, label, effect, q_bh) |> head(15)
+
+# aantal hits per effectklasse (in standaarddeviaties)
+resultaat |> filter(q_bh < 0.05) |>
+  mutate(klasse = cut(abs(effect), c(0, 0.1, 0.2, Inf), right = FALSE)) |> count(klasse)
+
+# waarom geeft BH hier evenveel hits als p < 0,05? Kijk rond de grens van de BH-procedure:
+p_gesorteerd <- sort(resultaat$p); m <- length(p_gesorteerd)
+k_bh <- max(which(p_gesorteerd <= 0.05 * seq_along(p_gesorteerd) / m))    # grootste rang k met p(k) <= 0,05 * k / m
+tibble(rang = (k_bh - 2):(k_bh + 3), p = p_gesorteerd[(k_bh - 2):(k_bh + 3)],
+       drempel = 0.05 * ((k_bh - 2):(k_bh + 3)) / m)
+sum(resultaat$p > 0.05 / m & resultaat$p < 0.05)    # hits die Bonferroni mist (p tussen 0,05/m en 0,05)
 
 # ---------------------------------------------------------------
 # 5.5 Figuur 1: histogram van de p-waarden
@@ -966,5 +996,3 @@ dat_crp <- dat |> select(SEQN, obees, age, sex) |> left_join(crp_raw, by = "SEQN
 fit_crp <- lm(log10(crp) ~ obees + age + sex, data = dat_crp)
 10^coef(fit_crp)["obeesobees"]                 # factor waarmee CRP vermenigvuldigd wordt
 10^confint(fit_crp)["obeesobees", ]            # 95%-betrouwbaarheidsinterval van die factor
-
-
