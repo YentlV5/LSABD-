@@ -614,10 +614,10 @@ for (v in c("age_group", "sex", "period")) {
          width = 6, height = 5, bg = "white")
 }
 
-# ------------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------
 # Part 2: BMI en log-hs-CRP, gecorrigeerd voor leeftijd en cotinine, met interactie BMI x geslacht
 # Werkmap: zet die via een RStudio-project of setwd() op de projectmap (met de submap data/)
-# ------------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------
 
 library(tidyverse)
 dir.create("out", showWarnings = FALSE)
@@ -627,8 +627,7 @@ col_sex <- c(man = "#0072B2", vrouw = "#D55E00")   # zelfde kleuren als in Part 
 # ---------------------------------------------------------------
 # 4.1 Selectie van personen
 # ---------------------------------------------------------------
-setwd("~/Documents/GitHub/LSABD-")
-dat <- read_csv("data/NHANES_20212023_merged_filtered 1.csv", guess_max = 20000)
+dat <- read_csv("data/NHANES_merged.csv", guess_max = 20000)
 
 sel <- dat |>
   select(SEQN, RIAGENDR, RIDAGEYR, BMXBMI, LBXHSCRP, LBXCOT, LBDCOTLC, WTPH2YR_HSCRP_L)
@@ -780,6 +779,21 @@ b_acuut["bmi"] + b_acuut["bmi:sexvrouw"]       # helling vrouwen
 # ---------------------------------------------------------------
 # 4.8 Figuur: log-CRP tegen BMI, per geslacht
 # ---------------------------------------------------------------
+# verschil tussen vrouwen en mannen (in log hs-CRP) bij vaste BMI-waarden, met 95%-betrouwbaarheidsinterval
+# (b en V komen uit sectie 4.5: de coëfficiënten en de variantie-covariantiematrix van het hoofdmodel)
+bmi_waarden <- c(18, 30, 40)
+verschil    <- unname(b["sexvrouw"] + b["bmi:sexvrouw"] * bmi_waarden)
+se_verschil <- sqrt(V["sexvrouw", "sexvrouw"] + bmi_waarden^2 * V["bmi:sexvrouw", "bmi:sexvrouw"] +
+                      2 * bmi_waarden * V["sexvrouw", "bmi:sexvrouw"])
+verschil_tabel <- tibble(bmi      = bmi_waarden,
+                         verschil = verschil,
+                         ci_laag  = verschil - 1.96 * se_verschil,
+                         ci_hoog  = verschil + 1.96 * se_verschil,
+                         factor   = exp(verschil))          # hoeveel keer hoger is CRP bij vrouwen dan bij mannen
+verschil_tabel
+write_csv(verschil_tabel, "out/part2_verschil_geslacht.csv")
+-1 * b["sexvrouw"] / b["bmi:sexvrouw"]                      # BMI waarbij de lijnen kruisen
+
 # voorspelde lijnen van het hoofdmodel, bij gemiddelde leeftijd en gemiddelde log cotinine
 nieuw <- d |>
   group_by(sex) |>
