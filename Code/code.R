@@ -69,6 +69,18 @@ many_vars <- names(n_unique)[n_unique > 12]
 length(many_vars)
 
 # ============================================================
+# STEP 1.1b  DUBBELE VARIABELEN (zelfde meting in twee eenheden)
+# ============================================================
+cont_vars <- names(dat)[sapply(dat, is.numeric) & n_unique > 30 & !str_starts(names(dat), "WT")]
+cormat <- suppressWarnings(cor(as.matrix(dat[, cont_vars]), use = "pairwise.complete.obs"))
+cormat[upper.tri(cormat, diag = TRUE)] <- NA          # elk paar maar 1 keer
+dup_pairs <- as.data.frame(as.table(cormat)) |>
+  rename(var1 = Var1, var2 = Var2, r = Freq) |>
+  filter(abs(r) > 0.999)
+nrow(dup_pairs)     
+dup_pairs    
+
+# ============================================================
 # STEP 1.2  DESCRIBE YOUR DATA
 # ============================================================
 
@@ -365,6 +377,7 @@ library(impute)
 person_NA <- rowMeans(is.na(feat_scaled))
 sum(person_NA > 0.5)                            # aantal personen dat wegvalt
 keep_p      <- person_NA <= 0.5
+table(cut(dat$RIDAGEYR[!keep_p], c(-1, 17, 39, 59, 79, 80)))
 feat_scaled <- feat_scaled[keep_p, ]
 annot       <- annot[keep_p, ]
 ids         <- ids[keep_p, ]
@@ -631,7 +644,7 @@ dat <- read_csv("data/NHANES_20212023_merged_filtered 1.csv", guess_max = 20000)
 
 sel <- dat |> 
   
-  select(SEQN, RIAGENDR, RIDAGEYR, BMXBMI, LBXHSCRP, LBXCOT, LBDCOTLC, WTPH2YR_HSCRP_L) 
+  select(SEQN, RIAGENDR, RIDAGEYR, BMXBMI, LBXHSCRP, LBXCOT, LBDCOTLC, WTPH2YR_HSCRP_L, RIDEXPRG, RIDRETH3) 
 
 stappen <- tibble(
   stap = c("Alle personen",
@@ -735,11 +748,12 @@ png("out/fig4_diagnostiek.png", width = 1400, height = 1100, res = 150)
 par(mfrow = c(2, 2))
 plot(model, which = 1:4)
 dev.off()
+max(cooks.distance(model))  
 
 # lineariteit: voegt een kwadratische BMI-term iets toe?
 model_kwad <- lm(log_crp ~ bmi * sex + I(bmi^2) + age + log_cot, data = d)
 anova(model, model_kwad)
-
+coef(model_kwad)["I(bmi^2)"] 
 # collineariteit tussen de verklarende variabelen
 cor(d |> select(bmi, age, log_cot))
 
@@ -759,6 +773,9 @@ haal <- function(m, naam) {
 m_geen_acuut <- lm(log_crp ~ bmi * sex + age + log_cot, data = filter(d, LBXHSCRP <= 10))
 m_gewogen    <- lm(log_crp ~ bmi * sex + age + log_cot, data = d, weights = WTPH2YR_HSCRP_L)
 m_zonder_cot <- lm(log_crp ~ bmi * sex + age, data = d)
+m_niet_zwanger <- lm(log_crp ~ bmi * sex + age + log_cot,
+                     data = filter(d, is.na(RIDEXPRG) | RIDEXPRG != 1))
+m_herkomst <- lm(log_crp ~ bmi * sex + age + log_cot + factor(RIDRETH3), data = d)
 
 m_kwad_geen_acuut <- lm(log_crp ~ bmi * sex + I(bmi^2) + age + log_cot, data = filter(d, LBXHSCRP <= 10))
 
@@ -768,7 +785,9 @@ gevoeligheid <- bind_rows(
   haal(m_geen_acuut,      "Zonder CRP > 10 mg/L"),
   haal(m_kwad_geen_acuut, "Zonder CRP > 10 mg/L, met BMI^2"),
   haal(m_gewogen,         "Gewogen (WTPH2YR_HSCRP_L)"),
-  haal(m_zonder_cot,      "Zonder cotinine"))
+  haal(m_zonder_cot,      "Zonder cotinine"),
+  haal(m_niet_zwanger,    "Zonder zwangere vrouwen"),
+  haal(m_herkomst,        "Gecorrigeerd voor herkomst"))
 gevoeligheid
 write_csv(gevoeligheid, "out/part2_gevoeligheid.csv")
 
@@ -880,7 +899,7 @@ length(lab_vars)
 n_distinct(raw$LBDSGLSI, na.rm = TRUE); n_distinct(raw$LBXSGL, na.rm = TRUE)    # glucose: 29 tegenover 236 verschillende waarden
 n_distinct(raw$LBDSIRSI, na.rm = TRUE); n_distinct(raw$LBXSIR, na.rm = TRUE)    # ijzer: 47 tegenover 221
 cor(clean$LBXSGL, clean$LBDSGLSI, use = "pairwise.complete.obs")                # 0,973
-cor(clean$LBXSIR, clean$LBDSIRSI, use = "pairwise.complete.obs")                # 0,999
+cor(clean$LBXSIR, clean$LBDSIRSI, use = "pairwise.complete.obs")                # 0,99899
 lab_vars <- setdiff(lab_vars, c("LBDSGLSI", "LBDSIRSI"))   # de conventionele versies (LBXSGL en LBXSIR) blijven
 length(lab_vars)
 
@@ -912,7 +931,7 @@ toets <- function(v) {
   tibble(variable = v, n = nobs(fit), effect = s[1], se = s[2], ci_laag = ci[1], ci_hoog = ci[2], p = s[4])
 }
 resultaat <- map_dfr(test_vars, toets)
-
+range(resultaat$n)        # kleinste en grootste aantal personen per toets   
 # ---------------------------------------------------------------
 # 5.4 Correctie voor meervoudig toetsen
 # ---------------------------------------------------------------
@@ -930,6 +949,11 @@ write_csv(resultaat, "out/part3_resultaten.csv")
 write_csv(tel, "out/part3_aantallen.csv")
 
 resultaat |> select(variable, label, effect, q_bh) |> head(15)
+
+# geslachtshormonen in de resultaten (gezamenlijk model, gecorrigeerd voor geslacht)
+hormonen <- c("LBXTST", "LBXSHBG", "LBXEST", "LBXESO")   # testosteron, SHBG, estradiol, estron
+resultaat |> filter(variable %in% hormonen) |>
+  select(variable, label, effect, ci_laag, ci_hoog, q_bh)
 
 # aantal hits per effectklasse (in standaarddeviaties)
 resultaat |> filter(q_bh < 0.05) |>
