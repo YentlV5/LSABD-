@@ -1,0 +1,1290 @@
+---
+title: "LSABD group project – NHANES 2021-2023 (Parts 1 to 3)"
+author: "Group [number] – [names]"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+---
+
+```{r setup, include = FALSE}
+# General settings for all chunks
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5, fig.align = "center")
+
+# IMPORTANT: in R Markdown, setwd() only applies within a single chunk.
+# Place this .Rmd file in the root folder of the repository (next to the folders data/ and out/),
+# so that all relative paths work. If it is stored elsewhere, set the project folder here:
+# knitr::opts_knit$set(root.dir = "~/Documents/GitHub/LSABD-")
+```
+
+```{r packages}
+library(tidyverse)
+library(impute)     # once: BiocManager::install("impute")
+library(pheatmap)   # once: install.packages("pheatmap")
+library(cluster)
+library(Rtsne)      # once: install.packages("Rtsne")
+# also required: ggrepel, lmtest, sandwich (install.packages(...)); used via package::function()
+
+dir.create("out", showWarnings = FALSE)
+
+# File names in one place: change them here if the files in data/ have different names.
+data_file <- "data/NHANES_20212023_merged_filtered 1.csv"
+cb_file   <- "data/NHANES_20212023_codebook_filtered 1.csv"
+```
+
+# Part 1 – Step 1: data exploration
+
+## 1.1 Reading the data and structure
+
+We read the merged NHANES data and the codebook. `guess_max = 20000` makes R determine the type of each column from 20,000 rows instead of 1,000; without it, nearly empty columns are read as "logical" and real values are lost.
+
+```{r read-data}
+dat <- read_csv(data_file, guess_max = 20000)
+codebook <- read_csv(cb_file, locale = locale(encoding = "latin1"))
+```
+
+How many participants (rows) and variables (columns)? Are there duplicated participants, missing IDs or identical rows?
+
+```{r structure}
+dim(dat)
+sum(duplicated(dat$SEQN))   # duplicated participants
+sum(is.na(dat$SEQN))        # missing ID
+sum(duplicated(dat))        # identical rows
+```
+
+A first look at the data and the R data types.
+
+```{r first-look}
+head(dat[, 1:10])
+glimpse(dat[, 1:20])
+table(sapply(dat, class))
+count(codebook, component)   # demographics, examination, laboratory, questionnaire
+```
+- The dataset contains 11,933 participants (samples) and 486 variables (features): far more features than a classical study, and not omics but demographic, examination, laboratory and questionnaire data.
+- Each row is a unique participant, no ID is missing and there are no identical rows: there are no duplicate records.
+- Almost all columns are numeric; BPAOARM (arm used for the blood-pressure measurement, R or L) is the only text variable. The one logical column is a nearly empty column (BMIHEAD). The decimal separator is a point and empty fields are NA, so the data were read without problems.
+
+## 1.2 Types of variables
+
+The number of distinct values per variable gives a quick first classification: ≤ 1 = constant or empty, 2 = binary, 3–12 = categorical or counts (judged manually from the label), > 12 = continuous or discrete.
+
+```{r variable-types}
+n_unique <- sapply(dat, n_distinct, na.rm = TRUE)
+
+constant_vars <- names(n_unique)[n_unique <= 1]
+length(constant_vars)
+codebook |> filter(variable %in% constant_vars)
+
+binary_vars <- names(n_unique)[n_unique == 2]
+length(binary_vars)
+
+few_vars <- names(n_unique)[n_unique >= 3 & n_unique <= 12]
+length(few_vars)
+print(codebook |> filter(variable %in% few_vars), n = Inf)
+
+many_vars <- names(n_unique)[n_unique > 12]
+length(many_vars)
+```
+Result:
+- Constant or empty variables (51) contain no information and are removed in step 2.
+- 99 binary variables: a large share of the binary variables are not measurements but flags (...LC: the value was below the detection limit), and SDMVPSU and the weights are design variables. Neither describes a characteristic of a participant.
+- The 60 variables with 3 to 12 values were classified manually from their label: 29 nominal (e.g. race/ethnicity RIDRETH3, yes/no/don't-know questions, hepatitis tests), 11 ordinal (e.g. education level DMDEDUC2, age groups), 5 discrete (e.g. household size DMDHHSIZ) and 15 continuous (e.g. calcium, ethyl mercury, blood levels of volatile compounds).
+
+
+## 1.3 Duplicated variables (the same measurement in two units)
+
+NHANES reports many laboratory values in both a conventional and an SI unit (e.g. HDL in mg/dL and in mmol/L). Pairs with |r| > 0.999 are almost certainly the same measurement. This table provides the list of SI variants that we remove in step 2 (b3). Two SI variants (glucose `LBDSGLSI` and iron `LBDSIRSI`) are rounded to few distinct values in the raw data, so their correlation with the conventional variant falls just below 0.999 (0.973 and 0.99899). We add them to the list manually in b3.
+
+```{r duplicate-pairs}
+cont_vars <- names(dat)[sapply(dat, is.numeric) & n_unique > 30 & !str_starts(names(dat), "WT")]
+cormat <- suppressWarnings(cor(as.matrix(dat[, cont_vars]), use = "pairwise.complete.obs"))
+cormat[upper.tri(cormat, diag = TRUE)] <- NA          # each pair only once
+dup_pairs <- as.data.frame(as.table(cormat)) |>
+  rename(var1 = Var1, var2 = Var2, r = Freq) |>
+  filter(abs(r) > 0.999)
+nrow(dup_pairs)
+dup_pairs
+```
+- Result: 41 pairs, of which 1 is a false positive: BMXRECUM and PHASUPMN, measured together in only 2 participants.
+
+## 1.4 Descriptive statistics
+
+Ten key variables: minimum, quartiles, median, mean, maximum and number of NAs.
+
+```{r descriptive}
+key_vars <- c("RIDAGEYR", "BMXBMI", "BMXWAIST", "BPXOSY1", "LBDHDD",
+              "LBXTLG", "LBXGLU", "LBXGH", "LBXHSCRP", "LBXHGB")
+codebook |> filter(variable %in% key_vars)
+summary(dat[, key_vars])
+sd(dat$BMXBMI, na.rm = TRUE)
+```
+- For the skewed variables, the mean lies clearly above the median (triglycerides 116 versus 96, hs-CRP 3.4 versus 1.45): a long tail of high values. These are not erroneous measurements but genuine outliers.
+
+
+Histograms on the raw scale and after log10: does the shape become more symmetric? This supports the log transformation in step 2d.
+
+```{r histograms, fig.height = 6}
+par(mfrow = c(2, 5))
+for (v in key_vars) hist(dat[[v]], main = v, xlab = "")
+par(mfrow = c(2, 5))
+for (v in key_vars) hist(log10(dat[[v]]), main = paste("log10", v), xlab = "")
+par(mfrow = c(1, 1))
+
+# save the same figures as files
+png("out/fig_histograms_raw.png", width = 1400, height = 700, res = 120)
+par(mfrow = c(2, 5)); for (v in key_vars) hist(dat[[v]], main = v, xlab = ""); dev.off()
+png("out/fig_histograms_log10.png", width = 1400, height = 700, res = 120)
+par(mfrow = c(2, 5)); for (v in key_vars) hist(log10(dat[[v]]), main = paste("log10", v), xlab = ""); dev.off()
+```
+
+Boxplot of BMI: the points beyond the whiskers are potential outliers.
+
+```{r boxplot-bmi}
+boxplot(dat$BMXBMI, main = "BMI")
+```
+
+## 1.5 Categorical variables and special values
+
+Sex (1 = male, 2 = female), race/ethnicity, education (note code 9 = "don't know") and the top-coding of age at 80 years.
+
+```{r categorical}
+table(dat$RIAGENDR, useNA = "ifany")
+table(dat$RIDRETH3, useNA = "ifany")
+table(dat$DMDEDUC2, useNA = "ifany")
+barplot(table(dat$RIDRETH3), main = "Race/ethnicity (RIDRETH3)")
+table(dat$RIDAGEYR == 80)
+```
+- Questionnaire variables contain special codes (7/9, 77/99, 777/999, 7777/9999) for "refused" or "don't know", e.g. 11 participants with code 9 for education.
+- Top-coding: age is capped at 80 (525 participants have exactly 80, even if they are older). The income-to-poverty ratio (INDFMPIR) is also capped at 5. This reduces the spread at the upper end.
+- Education has 4,139 NAs, mainly because the question was asked only to adults: missingness depends on age.
+
+## 1.6 Missing values
+
+How much is missing, per variable, and why? The 3,073 participants with an interview only (RIDSTATR = 1) have no examination or laboratory data; moreover, many laboratory panels were measured in a subsample (e.g. fasting glucose).
+
+```{r missing}
+sum(is.na(dat))
+pct_NA <- colMeans(is.na(dat)) * 100
+hist(pct_NA, breaks = 40, xlab = "% NA per variable", main = "Missing values per variable")
+round(sort(pct_NA, decreasing = TRUE)[1:15], 1)
+median(pct_NA)
+
+table(dat$RIDSTATR)    # 1 = interview only, 2 = interview + examination
+dat |> group_by(RIDSTATR) |>
+  summarise(pct_NA_glucose = mean(is.na(LBXGLU)) * 100,
+            pct_NA_BMI     = mean(is.na(BMXBMI)) * 100)
+
+# special codes: 9 = "don't know" for education (set to NA in step 2)
+sum(dat$DMDEDUC2 == 9, na.rm = TRUE)
+```
+- More than half of all cells (3.1 million of 5.8 million) are missing, and the median variable misses 41%. The variables with the most NAs (e.g. BMIHEAD, DBQ073D, BMIRECUM) are almost empty (99 to 100%).
+- Missingness is structural, not random: the 3,073 participants with an interview only never had an examination or laboratory test (100% NA for glucose and BMI), many laboratory panels were measured in a subsample (glucose, triglycerides and LDL only in fasting participants) and questionnaire items depend on age. Among examined participants, the percentage of NAs is much lower (BMI 4.4%).
+
+
+# Part 1 – Step 2: preprocessing
+
+We read the data again, so that step 2 can run independently of step 1. The three thresholds are set as parameters at the top: change them and re-run to see their effect.
+
+```{r step2-start}
+dat <- read_csv(data_file, guess_max = 20000)
+codebook <- read_csv(cb_file, locale = locale(encoding = "latin1"))
+
+max_NA   <- 40     # keep variables with at most 40% NA (among examined participants)
+cor_cut  <- 0.999  # |r| > 0.999 = the same measurement in a different unit
+skew_cut <- 1      # log-transform variables with skewness > 1
+
+skew <- function(x) { x <- x[!is.na(x)]; mean((x - mean(x))^3) / sd(x)^3 }
+
+# log: number of variables and participants after each step
+log_steps <- tibble(step = "start", n_variables = ncol(dat), n_participants = nrow(dat))
+add_log <- function(step, d) {
+  log_steps <<- bind_rows(log_steps, tibble(step = step, n_variables = ncol(d), n_participants = nrow(d)))
+}
+```
+
+## a. Missing values
+
+### a1. How much is missing?
+
+
+```{r a1}
+pct_NA   <- colMeans(is.na(dat)) * 100
+n_unique <- sapply(dat, n_distinct, na.rm = TRUE)
+sum(pct_NA == 0)
+sum(n_unique <= 10)
+sum(pct_NA > 90)
+sum(pct_NA > 75 & pct_NA <= 90)
+```
+- 12 variables without NAs, 35 with more than 90% NA and 121 between 75 and 90%.
+- Missingness is therefore not random (not MCAR) but largely structural: it depends on who was examined, which subsample was measured and age (see 1.6).
+
+### a2. Special codes become NA
+
+Codes such as 7/9, 77/99, 777/999 and 7777/9999 mean "refused" or "don't know" in questionnaire variables. We convert them to NA **per variable**: in RIDRETH3, 7 is a genuine category, and in laboratory values 77 or 99 are ordinary measurements.
+
+```{r a2}
+special <- list(
+  list(vars = c("DMQMILIZ", "DMDEDUC2", "WHQ030E", "MCQ080E", "ALQ111", "ALQ151",
+                "DBQ010", "DBQ330", "DBQ360", "DBQ370", "DBQ390", "DBQ400",
+                "DBQ421", "DBQ424", "DBQ930", "DBQ935", "DBQ940", "DBQ945",
+                "ECQ080", "ECQ090"), codes = c(7, 9)),
+  list(vars = c("DMDYRUSR", "DMDMARTZ", "ALQ121", "ALQ142", "ALQ270", "ALQ280"),
+       codes = c(77, 99)),
+  list(vars = c("ALQ130", "ALQ170"), codes = c(777, 999)),
+  list(vars = c("DBD381", "DBD411", "ECD070A", "ECD070B"), codes = c(7777, 9999))
+)
+na_before <- sum(is.na(dat))
+for (g in special) {
+  for (v in g$vars) dat[[v]][dat[[v]] %in% g$codes] <- NA
+}
+sum(is.na(dat)) - na_before   # number of new NAs
+```
+
+### a3. Which participants do we keep?
+
+```{r a3}
+table(dat$RIDSTATR)
+dat <- dat |> filter(RIDSTATR == 2)
+add_log("examined participants only", dat)
+```
+- We keep the 8,860 participants who were examined. The 3,073 with an interview only have no examination or laboratory data (never measured); kNN imputation would invent measurements for them.
+- A decision that depends on the hypothesis: if the research question concerned questionnaire data only, we would keep these participants; if it concerns adults, we also filter on RIDAGEYR >= 18.
+
+
+### a4. Removing variables without information
+
+Constant or empty variables, the ID and survey weights (stored separately in `ids`) and the "below detection limit" flags (…LC).
+
+```{r a4}
+n_unique <- sapply(dat, n_distinct, na.rm = TRUE)
+constant_vars <- names(n_unique)[n_unique <= 1]
+length(constant_vars)
+design_vars <- c("SEQN", names(dat)[str_detect(names(dat), "^WT")], "SDMVSTRA", "SDMVPSU")
+flag_vars   <- names(dat)[str_detect(names(dat), "^(LBD|URD).*LC$")]
+ids <- dat |> select(SEQN, any_of(c("WTMEC2YR", "SDMVSTRA", "SDMVPSU")))
+dat <- dat |> select(-any_of(c(constant_vars, design_vars, flag_vars)))
+add_log("constant, ID/weight and flag variables removed", dat)
+ncol(dat)
+```
+- 52 constant variables (one more than in step 1, because only examined participants remain).
+- 486 → 331 variables.
+- Constant or empty variables contain no information (there is no difference between participants). The weights and strata belong to the sampling design and are not characteristics of a participant; the LC flags are not measurements.
+
+### a5. Removing variables with too many NAs
+
+Variables with more than `max_NA`% NA are removed. Trade-off: this also removes fasting glucose, triglycerides and LDL (measured only in a subsample).
+
+```{r a5}
+pct_NA <- colMeans(is.na(dat)) * 100
+hist(pct_NA, breaks = 40, xlab = "% NA per variable (examined participants)",
+     main = "Missing values after selecting participants")
+sum(pct_NA > max_NA)
+dat <- dat |> select(all_of(names(pct_NA)[pct_NA <= max_NA]))
+add_log(paste0("variables with > ", max_NA, "% NA removed"), dat)
+ncol(dat)
+```
+- 128 variables with more than 40% NA (measured among examined participants) are removed (331 → 203).
+- Trade-off: this also removes useful variables such as glucose, triglycerides and LDL cholesterol. These were measured only in a fasting subgroup (about 60 to 70% NA).
+
+### a6. Categorical annotation and numerical features
+
+Variables with at most 12 values become categorical annotation (used for colouring in the quality control, not imputed); the remaining variables are numerical features.
+
+```{r a6}
+n_unique <- sapply(dat, n_distinct, na.rm = TRUE)
+annot <- dat |> select(all_of(names(n_unique)[n_unique <= 12]))
+feat  <- dat |> select(all_of(names(n_unique)[n_unique > 12]))
+dim(annot); dim(feat)
+```
+
+The kNN imputation itself is performed at the very end (step f), on the transformed and standardised data: kNN relies on distances between participants, and these are only fair when all variables are on the same scale.
+
+## b. Outliers and filtering
+
+### b1. Outliers (IQR rule)
+
+A value is an outlier if it lies more than 1.5 × IQR below Q1 or above Q3. We count these per variable.
+
+```{r b1}
+count_outliers <- function(x) {
+  q <- quantile(x, c(0.25, 0.75), na.rm = TRUE); i <- q[2] - q[1]
+  sum(x < q[1] - 1.5 * i | x > q[2] + 1.5 * i, na.rm = TRUE)
+}
+n_out   <- sapply(feat, count_outliers)
+pct_out <- round(n_out / colSums(!is.na(feat)) * 100, 1)
+round(sort(pct_out, decreasing = TRUE)[1:10], 1)
+
+boxplot(feat$BMXBMI, main = "BMI")
+sum(abs(scale(feat$BMXBMI)) > 3, na.rm = TRUE)    # BMI outliers according to z-score > 3
+```
+**Decision:** outliers are not removed; they are genuine measurements (e.g. smokers with high cotinine). The log transformation (d) reduces their influence.
+Most outliers occur in skewed laboratory variables (cotinine, vitamin D2, mercury): a small group has much higher values than the rest. For BMI, 88 participants have z > 3.
+
+
+### b2. Variables without spread (IQR = 0)
+
+IQR = 0 means that at least half of the values are identical, usually "below the detection limit". Such a variable has too little variation to explain anything.
+
+```{r b2}
+iqr0 <- names(feat)[sapply(feat, IQR, na.rm = TRUE) == 0]
+iqr0
+feat <- feat |> select(-all_of(iqr0))
+```
+- 5 variables are removed (inorganic mercury in two units, two forms of folate and vitamin D2).
+
+### b3. Removing duplicated measurements
+
+For each pair from Section 1.3, we keep the conventional unit and remove the SI variant. Keeping both would count the same measurement twice in PCA and clustering. We use a fixed list, because many variables end in SI without having a conventional counterpart (e.g. LBXWBCSI). Cholesterol and triglycerides from two separate laboratory tests are different measurements, so both are kept. The two rounded SI variants from 1.3 (`LBDSGLSI`, `LBDSIRSI`) are listed at the end.
+
+```{r b3}
+si_vars <- c("URXUMS", "URXCRS", "LBDHDDSI", "LBDTRSI", "LBDLDLSI", "LBDLDMSI", "LBDLDNSI",
+             "LBDTCSI", "LBDFERSI", "LBDRFOSI", "LBDINSI", "LBDBPBSI", "LBDBCDSI", "LBDTHGSI",
+             "LBDBSESI", "LBDBMNSI", "LBDIHGSI", "LBDBGMSI", "LBDGLUSI", "LBDFOTSI", "LBD17HSI",
+             "LBDANDSI", "LBDAMHSI", "LBDDHESI", "LBDESTSI", "LBDESOSI", "LBDES1SI", "LBDPG4SI",
+             "LBDTSTSI", "LBDSALSI", "LBDSBUSI", "LBDSCRSI", "LBDSGBSI", "LBDSPHSI", "LBDSTBSI",
+             "LBDSCHSI", "LBDSTPSI", "LBDSTRSI", "LBDSUASI", "LBDTFRSI",
+             "LBDSGLSI", "LBDSIRSI")   # rounded SI variants, r just below 0.999 (see 1.3)
+length(si_vars)
+dup_vars <- intersect(si_vars, names(feat))
+length(dup_vars)
+feat <- feat |> select(-all_of(dup_vars))
+ncol(feat)
+
+# check: any pairs left with |r| > cor_cut? (ideally an empty table)
+cm <- cor(feat, use = "pairwise.complete.obs")
+cm[lower.tri(cm, diag = TRUE)] <- NA
+rest <- which(abs(cm) > cor_cut, arr.ind = TRUE)
+data.frame(var1 = rownames(cm)[rest[, 1]], var2 = colnames(cm)[rest[, 2]])
+
+log_steps <- bind_rows(log_steps, tibble(step = "numerical features after filtering (b)",
+                                         n_variables = ncol(feat), n_participants = nrow(feat)))
+```
+- Of the 42 SI variants, 33 were still present at this point. The other 9 had already been removed: for glucose, triglycerides, LDL, insulin, ferritin and the transferrin receptor, both variants were removed by the NA filter (more than 40% NA), and inorganic mercury by the IQR rule (b2).
+- After this step, 131 numerical variables remain and no pairs with |r| > 0.999 are left.
+
+
+## c. Normalisation of omics data
+
+Not applicable: these are not omics data (no counts, no sequencing depth, no spike-ins). The laboratory values are already calibrated concentrations. The appropriate form of scaling is the standardisation in step e.
+
+## d. Log transformation
+
+Variables with skewness > `skew_cut` are log10-transformed. Variables with values ≤ 0 are first shifted slightly (by half the distance to the next value), because log10(0) is undefined.
+```{r d-log}
+sk_before <- sapply(feat, skew)
+round(sort(sk_before, decreasing = TRUE)[1:10], 1)
+sum(sk_before > skew_cut)
+
+log_vars <- names(sk_before)[sk_before > skew_cut]
+feat_log <- feat
+for (v in log_vars) {
+  x <- feat[[v]]
+  m <- min(x, na.rm = TRUE)
+  if (m <= 0) x <- x - m + (min(x[x > m], na.rm = TRUE) - m) / 2
+  feat_log[[v]] <- log10(x)
+}
+sk_after <- sapply(feat_log, skew)
+summary(abs(sk_before[log_vars]))    # before
+summary(abs(sk_after[log_vars]))     # after
+```
+- 70 of the 131 variables are strongly right-skewed. After log10, the median skewness drops from 3.9 to 0.5: the distributions are nearly symmetric (figure).
+- The logarithm turns multiplications into additions: a tenfold difference has the same size everywhere, which is the biologically meaningful comparison for concentrations.
+- It also reduces the influence of the outliers from b1.
+- Some residual skewness (maximum 2.87) remains, usually because of many values at the detection limit. We accept this.
+
+
+The four most skewed variables, raw (top) and after log10 (bottom):
+
+```{r d-figure, fig.height = 6}
+plot_vars <- names(sort(sk_before[log_vars], decreasing = TRUE))[1:4]
+par(mfrow = c(2, 4))
+for (v in plot_vars) hist(feat[[v]],     main = paste(v, "(raw)"),   xlab = "")
+for (v in plot_vars) hist(feat_log[[v]], main = paste(v, "(log10)"), xlab = "")
+par(mfrow = c(1, 1))
+
+png("out/fig_log_before_after.png", width = 1200, height = 600, res = 120)
+par(mfrow = c(2, 4))
+for (v in plot_vars) hist(feat[[v]],     main = paste(v, "(raw)"),   xlab = "")
+for (v in plot_vars) hist(feat_log[[v]], main = paste(v, "(log10)"), xlab = "")
+dev.off()
+```
+
+## e. Standardisation
+
+Z-score per variable (mean 0, SD 1), so that variables with large units do not dominate PCA, clustering and heatmaps. Standardisation changes only the scale, not the shape; hence log transformation first, then standardisation.
+
+```{r e-scale}
+feat_scaled <- scale(feat_log)
+round(head(colMeans(feat_scaled, na.rm = TRUE)), 3)        # ~0
+round(head(apply(feat_scaled, 2, sd, na.rm = TRUE)), 3)    # 1
+
+par(mfrow = c(1, 2))
+boxplot(feat_log[, 1:20],    las = 2, main = "before standardisation", cex.axis = 0.6)
+boxplot(feat_scaled[, 1:20], las = 2, main = "after standardisation",  cex.axis = 0.6)
+par(mfrow = c(1, 1))
+
+png("out/fig_scaling_before_after.png", width = 1200, height = 500, res = 120)
+par(mfrow = c(1, 2))
+boxplot(feat_log[, 1:20],    las = 2, main = "before standardisation", cex.axis = 0.6)
+boxplot(feat_scaled[, 1:20], las = 2, main = "after standardisation",  cex.axis = 0.6)
+dev.off()
+```
+
+
+## f. kNN imputation
+
+First, we remove participants missing more than half of the features: kNN is not reliable for them. We also show their age, because this is a selection. Next, `impute.knn(k = 10)` replaces each missing value with the mean of the 10 most similar participants.
+
+```{r f-imputation}
+person_NA <- rowMeans(is.na(feat_scaled))
+sum(person_NA > 0.5)
+keep_p <- person_NA <= 0.5
+table(cut(dat$RIDAGEYR[!keep_p], c(-1, 17, 39, 59, 79, 80)))   # age of the removed participants
+
+feat_scaled <- feat_scaled[keep_p, ]
+annot       <- annot[keep_p, ]
+ids         <- ids[keep_p, ]
+log_steps <- bind_rows(log_steps, tibble(step = "participants with > 50% NA in features removed",
+                                         n_variables = ncol(feat_scaled), n_participants = nrow(feat_scaled)))
+
+sum(is.na(feat_scaled))
+round(100 * mean(is.na(feat_scaled)), 1)
+set.seed(123)
+feat_imp <- impute.knn(as.matrix(feat_scaled), k = 10)$data
+sum(is.na(feat_imp))
+```
+- 7,230 participants and 131 numerical variables remain, with 4.0% NA filled in by kNN (now 0 NA).
+- Limitations: (1) imputed values shrink the spread (the SD of imputed variables is 0.6 to 1.1 instead of 1); (2) the 1,630 removed participants (of whom 1,262 (77%) are children) have a different profile (more missing measurements), which is a selection; (3) the number of imputed values per participant is related to age (children have more NAs), see 3.4.
+
+
+## Saving
+
+Two versions: with imputation (for the quality control in step 3) and without imputation (for Parts 3 and 4: BMI was part of the kNN distances, so the imputed values contain BMI information).
+
+```{r save}
+write_csv(bind_cols(ids, annot, as_tibble(feat_imp)),    "out/nhanes_clean_imputed.csv")
+write_csv(bind_cols(ids, annot, as_tibble(feat_scaled)), "out/nhanes_clean_not_imputed.csv")
+write_csv(log_steps, "out/preprocessing_log.csv")
+log_steps
+```
+
+# Part 1 – Step 3: quality control through visualisation
+
+Question: do participants cluster according to biology (age, sex) or according to a technical factor (period of the year, arm used for the blood-pressure measurement, number of imputed values)?
+
+```{r step3-start}
+imp     <- read_csv("out/nhanes_clean_imputed.csv")
+not_imp <- read_csv("out/nhanes_clean_not_imputed.csv")
+raw     <- read_csv(data_file, guess_max = 20000)
+
+id_cols    <- c("SEQN", "WTMEC2YR", "SDMVSTRA", "SDMVPSU")
+n_unique   <- sapply(imp, n_distinct, na.rm = TRUE)
+annot_cols <- setdiff(names(imp)[n_unique <= 12], id_cols)
+feat_cols  <- setdiff(names(imp), c(id_cols, annot_cols))
+length(annot_cols); length(feat_cols)   # 34 categorical and 131 numerical variables
+
+feat <- as.matrix(imp[, feat_cols])
+rownames(feat) <- imp$SEQN
+dim(feat)
+
+# metadata: original age (in feat, age is a z-score), biological and technical factors
+meta <- imp |> select(SEQN, all_of(annot_cols)) |>
+  left_join(raw |> select(SEQN, age = RIDAGEYR), by = "SEQN") |>
+  mutate(
+    sex       = factor(RIAGENDR, labels = c("male", "female")),
+    age_group = cut(age, c(-1, 17, 39, 59, 79, 80),
+                    labels = c("0-17", "18-39", "40-59", "60-79", "80+")),
+    race      = factor(RIDRETH3),
+    period    = factor(RIDEXMON),                          # technical
+    arm       = factor(BPAOARM),                           # technical
+    n_imputed = rowSums(is.na(not_imp[, feat_cols]))       # technical
+  )
+
+col_map <- list(
+  sex       = c("male" = "#0072B2", "female" = "#D55E00"),
+  age_group = c("0-17" = "#FDE725", "18-39" = "#5DC863", "40-59" = "#21908C",
+                "60-79" = "#3B528B", "80+" = "#440154"),
+  period    = c("1" = "#999999", "2" = "#CC79A7"),
+  arm       = c("L" = "#F0E442", "R" = "#009E73")
+)
+```
+
+- The columns are split into ID/weights, categorical annotation (34) and numerical features (131). `feat` is the matrix used in the analyses.
+- `col_map` fixes the colours, so that, for example, age group 0-17 is always yellow in the heatmap, the PCA and the t-SNE.
+- `meta` contains the biological factors (sex, and age group based on the original age, because age is a z-score in `feat`) and the technical factors: period of the year, arm used for the blood-pressure measurement and the number of values filled in by imputation.
+
+
+## 3.1 All variables after preprocessing
+
+```{r boxplot-all, fig.width = 16, fig.height = 5}
+boxplot(feat, las = 2, cex.axis = 0.5, outline = FALSE,
+        main = "All numerical variables after preprocessing (standardised)")
+dev.copy(png, "out/fig3_boxplot_all_features.png", width = 3200, height = 900, res = 150)   # the same figure as a file
+dev.off()
+```
+- After log transformation and standardisation, all variables are on the same scale (median around 0), and no variable is still extremely skewed or exceptionally wide.
+
+## 3.2 Correlation heatmap
+
+Blocks along the diagonal are groups of strongly related variables (e.g. body measurements and blood pressure, hormones, forms of folate).
+
+```{r cor-heatmap, fig.width = 8, fig.height = 8}
+cm <- cor(feat)
+ph_cor <- pheatmap(cm, clustering_method = "ward.D2", show_rownames = FALSE, show_colnames = FALSE,
+                   main = "Correlation between the numerical variables")
+png("out/fig3_correlation_heatmap.png", width = 1200, height = 1200, res = 150)   # the same figure as a file
+grid::grid.draw(ph_cor$gtable)
+dev.off()
+```
+- Clear blocks of strongly related variables lie along the diagonal of the correlation heatmap (e.g. body measurements and blood pressure, hormones, forms of folate). Outside the blocks, correlations are mostly weak. Within the blocks some overlap remains: the repeated blood-pressure measurements (BPXOSY1–3, BPXODI1–3) and the body measurements (weight, BMI, waist, arm circumference) are strongly correlated and therefore partly carry the same information. Removing the duplicated units (b3) eliminated exact redundancy, but not all association.
+
+
+## 3.3 Heatmap of participants × variables
+
+A sample of 500 participants (for readability), with the colour scale capped at −3 to 3. The bars on the left show sex and age group (biology) and period and arm (technical factors).
+
+```{r participant-heatmap, fig.width = 10, fig.height = 7}
+set.seed(1)
+idx <- sample(nrow(feat), 500)
+ann_row <- data.frame(sex = meta$sex[idx], age_group = meta$age_group[idx],
+                      period = meta$period[idx], arm = meta$arm[idx],
+                      row.names = rownames(feat)[idx])
+mat <- feat[idx, ]
+mat[mat > 3]  <- 3
+mat[mat < -3] <- -3
+ph_pers <- pheatmap(mat, clustering_method = "ward.D2", show_rownames = FALSE, show_colnames = FALSE,
+                    annotation_row = ann_row, annotation_colors = col_map,
+                    treeheight_row = 40, treeheight_col = 40,
+                    main = "500 random participants x numerical variables")
+png("out/fig3_heatmap_persons.png", width = 1500, height = 1000, res = 110)       # the same figure as a file
+grid::grid.draw(ph_pers$gtable)
+dev.off()
+```
+- In the participant heatmap, participants with a similar profile form blocks. The bars for age group and sex form clear blocks (children, in yellow, group together, and men and women fall into separate parts). The bars for period and arm show no pattern.
+
+## 3.4 PCA
+
+Explained variance per component and the scree plot.
+
+```{r pca}
+pca <- prcomp(feat, center = TRUE, scale. = TRUE)
+var_expl <- summary(pca)$importance[2, ] * 100
+round(var_expl[1:10], 1)
+barplot(var_expl[1:20], names.arg = 1:20, xlab = "Principal component",
+        ylab = "% explained variance", main = "Scree plot")
+```
+- The first component explains 9.1% of the variance and the first ten together about 45%: the data are high-dimensional without a single dominant axis.
+
+
+PC1 versus PC2, coloured by biological and technical factors:
+
+```{r pca-plots, fig.width = 6, fig.height = 5}
+scores <- as_tibble(pca$x[, 1:5]) |> bind_cols(meta)
+pc_lab <- labs(x = sprintf("PC1 (%.1f%% of the variance)", var_expl[1]),
+               y = sprintf("PC2 (%.1f%% of the variance)", var_expl[2]))
+pc_plot <- function(var, title) {
+  ggplot(scores, aes(PC1, PC2, color = .data[[var]])) +
+    geom_point(alpha = 0.4, size = 0.8) + labs(title = title) + pc_lab +
+    scale_color_manual(values = col_map[[var]]) +
+    guides(color = guide_legend(override.aes = list(alpha = 1, size = 3))) +
+    theme_minimal(base_size = 13)
+}
+p_sex    <- pc_plot("sex", "biology: sex")
+p_age    <- pc_plot("age_group", "biology: age")
+p_period <- pc_plot("period", "technical: period")
+p_arm    <- pc_plot("arm", "technical: blood-pressure arm")
+p_nimp   <- ggplot(scores, aes(PC1, PC2, color = n_imputed)) + geom_point(alpha = 0.4, size = 0.8) +
+  scale_color_viridis_c() + labs(title = "technical: number of imputed values") + pc_lab +
+  theme_minimal(base_size = 13)
+p_sex; p_age; p_period; p_arm; p_nimp
+
+ggsave("out/fig3_pca_sex.png",      p_sex,    width = 6, height = 5, bg = "white")
+ggsave("out/fig3_pca_age.png",      p_age,    width = 6, height = 5, bg = "white")
+ggsave("out/fig3_pca_period.png",   p_period, width = 6, height = 5, bg = "white")
+ggsave("out/fig3_pca_arm.png",      p_arm,    width = 6, height = 5, bg = "white")
+ggsave("out/fig3_pca_nimputed.png", p_nimp,   width = 6, height = 5, bg = "white")
+```
+
+How much of each component does a factor explain (R² of a linear model)? High values for biological and low values for technical factors indicate a good dataset. Note that age itself is a variable in the PCA, so part of its association with PC1 is to be expected.
+
+```{r pca-r2}
+r2 <- function(pc, f) {
+  d <- tibble(y = scores[[pc]], f = scores[[f]]) |> drop_na()
+  round(summary(lm(y ~ f, data = d))$r.squared, 3)
+}
+factors <- c("sex", "age_group", "race", "period", "arm", "n_imputed")
+r2_table <- expand_grid(PC = paste0("PC", 1:5), factor = factors) |>
+  mutate(R2 = map2_dbl(PC, factor, r2)) |>
+  pivot_wider(names_from = PC, values_from = R2)
+r2_table
+write_csv(r2_table, "out/fig3_pca_R2_table.csv")
+```
+- PC1 is an age and body-size axis: age group explains 62% of PC1 (R² = 0.62), with children on the left and adults on the right. The variables with the largest loadings on PC1 are age, waist circumference, weight, arm circumference and blood pressure.
+- PC2 combines age (R² 0.25) and sex (0.11) and is driven by folate and vitamin D markers on one side and sex hormones (oestradiol, androstenedione, DHEAS) on the other. Sex is strongest on PC4 (0.20) and also on PC3 (0.13).
+- Technical factors explain almost nothing: period 0.5% and arm 0.1%. There is no indication of a batch effect.
+- One caveat: the number of imputed values explains 14% of PC1. This is because children have more missing measurements and therefore receive more kNN imputation; it is confounded with age. We mention this as a limitation.
+
+
+
+Which variables drive PC1 and PC2 (largest loadings)?
+
+```{r pca-loadings}
+load_pc <- as_tibble(pca$rotation[, 1:2], rownames = "variable")
+load_pc |> arrange(desc(abs(PC1))) |> head(10)
+load_pc |> arrange(desc(abs(PC2))) |> head(10)
+```
+
+## 3.5 Outlying participants
+
+Participants who lie more than 4 SD from the centre in PC1–5. We first examine what is going on with them before removing anyone.
+
+```{r outliers-pca}
+dist_pc <- sqrt(rowSums(pca$x[, 1:5]^2))
+thr <- mean(dist_pc) + 4 * sd(dist_pc)
+sum(dist_pc > thr)
+out_ids <- imp$SEQN[dist_pc > thr]
+meta |> filter(SEQN %in% out_ids) |> select(SEQN, sex, age, n_imputed)
+summary(meta$n_imputed[dist_pc > thr]); summary(meta$n_imputed)
+```
+- Only 1 of the 7,230 participants (a 70-year-old woman) lies more than 4 standard deviations from the centre in the first 5 components. None of her values were imputed, so this is not an imputation artefact.
+- Decision: we do not remove her. An extreme but genuine profile may reflect interesting biology (a disease or an extreme laboratory value), and a single participant does not change the analysis. If she later turns out to distort a model, we can examine her separately.
+
+
+
+## 3.6 Hierarchical clustering
+
+On a sample of 1,000 participants (the distance matrix of all participants is too large), with Ward linkage, cut into 3 clusters. We then compare the clusters with age, sex and period.
+
+```{r hclust, fig.width = 10, fig.height = 5}
+set.seed(2)
+idx_h <- sample(nrow(feat), 1000)
+d_h   <- dist(feat[idx_h, ], method = "euclidean")
+hc    <- hclust(d_h, method = "ward.D2")
+plot(hc, labels = FALSE, hang = -1, xlab = "1000 random participants", sub = "",
+     ylab = "distance (Ward)", main = "Hierarchical clustering (1000 participants, ward.D2)")
+rect.hclust(hc, k = 3, border = c("red", "blue", "darkgreen"))
+
+hc_cl <- cutree(hc, k = 3)
+table(hc_cl)
+table(cluster = hc_cl, age_group = meta$age_group[idx_h])
+table(cluster = hc_cl, sex       = meta$sex[idx_h])
+table(cluster = hc_cl, period    = meta$period[idx_h])
+```
+- Cluster 2 (365 participants) contains almost all children in the sample (154 of 178) and otherwise mainly young adults (127 aged 18 to 39), with more women (257 versus 108). Cluster 3 (226 participants) mainly contains older adults (169 of 226 are 60 or older) and many more women (196 versus 30). Cluster 1 (409 participants) contains adults aged 18 to 79, mostly men (312 versus 97).
+- The distribution over the two periods is about equal in all clusters (46% to 53% in period 1). There is therefore no indication of a technical effect; the clusters follow biology, mainly age.
+
+## 3.7 k-means
+
+Elbow plot (k = 1–10) and silhouette (k = 2–6) to choose k, followed by k-means with k = 3 on all participants. A silhouette of around 0.05 to 0.06 means that there are no sharp groups but a continuum.
+
+```{r kmeans}
+set.seed(3)
+wss <- sapply(1:10, function(k) kmeans(feat, centers = k, nstart = 10, iter.max = 50)$tot.withinss)
+plot(1:10, wss, type = "b", xlab = "number of clusters k", ylab = "total within-cluster variation",
+     main = "Elbow plot k-means")
+
+sil <- sapply(2:6, function(k) {
+  km <- kmeans(feat[idx_h, ], centers = k, nstart = 10, iter.max = 50)
+  mean(silhouette(km$cluster, d_h)[, "sil_width"])
+})
+names(sil) <- 2:6
+round(sil, 3)
+
+set.seed(4)
+km <- kmeans(feat, centers = 3, nstart = 25, iter.max = 50)
+table(km$cluster)
+table(cluster = km$cluster, age_group = meta$age_group)
+table(cluster = km$cluster, sex       = meta$sex)
+table(cluster = km$cluster, period    = meta$period)
+```
+
+```{r kmeans-pca, fig.width = 6, fig.height = 5}
+scores$kmeans <- factor(km$cluster)
+p_km <- ggplot(scores, aes(PC1, PC2, color = kmeans)) + geom_point(alpha = 0.4, size = 0.8) +
+  labs(title = "k-means (k = 3) on PCA") + pc_lab +
+  guides(color = guide_legend(override.aes = list(alpha = 1, size = 3))) + theme_minimal(base_size = 13)
+p_km
+ggsave("out/fig3_pca_kmeans.png", p_km, width = 6, height = 5, bg = "white")
+```
+- There is no clear elbow: the curve decreases gradually. The silhouette is very low (0.05 to 0.06 for all k), which means that there are no genuine, well-separated clusters: the participants form a continuum.
+- The partition with k = 3 should therefore be read as a division along a continuous age gradient rather than as three separate groups: one cluster mainly contains children and young adults (more women), one mainly adults aged 18 to 79 (more men) and one mainly people aged 60 and over (more women). The numbering of k-means clusters is arbitrary; see the tables for which number corresponds to which group.
+- The period of the year is distributed about evenly over all clusters (between 44% and 51% in period 1): no technical effect.
+
+
+
+## 3.8 t-SNE
+
+Non-linear dimensionality reduction that mainly preserves local structure, on a sample of 2,000 participants. Axes and distances between distant groups cannot be interpreted.
+
+```{r tsne, fig.width = 6, fig.height = 5}
+set.seed(5)
+idx_t <- sample(nrow(feat), 2000)
+tsne  <- Rtsne(feat[idx_t, ], perplexity = 30, check_duplicates = FALSE, pca = TRUE)
+tsne_df <- tibble(tSNE1 = tsne$Y[, 1], tSNE2 = tsne$Y[, 2],
+                  age_group = meta$age_group[idx_t], sex = meta$sex[idx_t],
+                  period = meta$period[idx_t])
+for (v in c("age_group", "sex", "period")) {
+  p <- ggplot(tsne_df, aes(tSNE1, tSNE2, color = .data[[v]])) + geom_point(alpha = 0.5, size = 0.8) +
+    labs(title = paste("t-SNE, coloured by", v)) +
+    scale_color_manual(values = col_map[[v]]) +
+    guides(color = guide_legend(override.aes = list(alpha = 1, size = 3))) +
+    theme_minimal(base_size = 13)
+  print(p)
+  ggsave(paste0("out/fig3_tsne_", v, ".png"), p, width = 6, height = 5, bg = "white")
+}
+```
+- In the t-SNE, too, participants are ordered by age: children form a distinct group at the bottom left, while adults and older adults lie along a gradual gradient. This confirms the PCA and the clustering: the structure is biological and continuous.
+
+
+# Part 2: BMI and hs-CRP
+
+**Research question:** in adults, is higher BMI associated with higher hs-CRP, independently of age and cotinine, and is this association stronger in women than in men?
+
+CRP is a marker of mild, chronic inflammation in the body. Adipose tissue produces inflammatory substances, so higher BMI is expected to go together with higher CRP. Cotinine is a breakdown product of nicotine and measures exposure to smoking (including passive smoking); smoking raises CRP and may be related to BMI, so it is a potential confounder.
+
+- H0 (association): after adjustment for age, cotinine and sex, there is no association between BMI and log hs-CRP (BMI slope = 0).
+- H1 (association): the BMI slope differs from 0 (two-sided test); we expect a positive slope (higher BMI, higher CRP).
+- H0 (interaction): the BMI slope is equal in men and women (interaction term = 0).
+- H1 (interaction): the BMI slope differs between men and women; we expect it to be larger in women.
+
+**Model:** `log(CRP) ~ BMI * sex + age + log(cotinine)`, i.e. linear regression with an interaction. We use the raw data (real units, no imputation).
+
+```{r p2-colours}
+col_sex <- c(male = "#0072B2", female = "#D55E00")
+```
+
+## 2.1 Selection of participants
+
+Adults with BMI, hs-CRP and cotinine (complete-case analysis). We count how many participants remain after each step.
+
+```{r p2-selection}
+dat <- read_csv(data_file, guess_max = 20000)
+sel <- dat |>
+  select(SEQN, RIAGENDR, RIDAGEYR, BMXBMI, LBXHSCRP, LBXCOT, LBDCOTLC,
+         WTPH2YR_HSCRP_L, RIDEXPRG, RIDRETH3)
+
+steps <- tibble(
+  step = c("All participants", "Adults (>= 18 years)", "BMI measured",
+           "hs-CRP measured", "Cotinine measured"),
+  n = c(nrow(sel),
+        sum(sel$RIDAGEYR >= 18),
+        sum(sel$RIDAGEYR >= 18 & !is.na(sel$BMXBMI)),
+        sum(sel$RIDAGEYR >= 18 & !is.na(sel$BMXBMI) & !is.na(sel$LBXHSCRP)),
+        sum(sel$RIDAGEYR >= 18 & !is.na(sel$BMXBMI) & !is.na(sel$LBXHSCRP) & !is.na(sel$LBXCOT))))
+steps
+write_csv(steps, "out/part2_selection.csv")
+
+d <- sel |>
+  filter(RIDAGEYR >= 18) |>
+  drop_na(BMXBMI, LBXHSCRP, LBXCOT, RIAGENDR) |>
+  mutate(sex     = factor(RIAGENDR, levels = c(1, 2), labels = c("male", "female")),
+         age     = RIDAGEYR,
+         bmi     = BMXBMI,
+         log_crp = log(LBXHSCRP),     # natural log
+         log_cot = log(LBXCOT))       # natural log
+
+table(d$sex)
+sum(d$LBXHSCRP > 10)      # CRP > 10 mg/L (possible acute infection)
+mean(d$LBDCOTLC == 1)     # proportion of cotinine values below the detection limit
+```
+- 5,665 adults remain (2,576 men and 3,089 women). This is more than sufficient for a model with 5 predictors (roughly 1,100 participants per predictor) and for an interaction.
+- The largest losses come from BMI (body measurements were only taken in participants who visited the examination centre) and CRP (measured in only part of the examined participants). The question can therefore be tested.
+- 403 participants (7.1%) have CRP > 10 mg/L. Such a high value usually indicates an acute infection or inflammation rather than chronic, BMI-related inflammation. We keep them in the main model and assess their influence in 2.7.
+- 39% of the cotinine values lie below the detection limit (non-smokers without measurable exposure). NHANES assigns a fixed value to these (detection limit 0.010 ng/mL; values below it are recorded as 0.010/√2 ≈ 0.007 ng/mL). Part of the distribution therefore consists of identical values, which is a limitation of cotinine as a continuous variable (source: NHANES 2021-2023 Cotinine and Hydroxycotinine – Serum, COT_L).
+
+
+## 2.2 Description by sex
+
+Median and quartiles, because CRP and cotinine are strongly skewed.
+
+```{r p2-description}
+description <- d |>
+  group_by(sex) |>
+  summarise(n = n(),
+            age_median = median(age),
+            bmi_median = median(bmi),
+            bmi_Q1 = quantile(bmi, 0.25), bmi_Q3 = quantile(bmi, 0.75),
+            crp_median = median(LBXHSCRP),
+            crp_Q1 = quantile(LBXHSCRP, 0.25), crp_Q3 = quantile(LBXHSCRP, 0.75),
+            cotinine_median = median(LBXCOT),
+            obese_pct = 100 * mean(bmi >= 30))
+description
+write_csv(description, "out/part2_description.csv")
+```
+- The two groups are comparable in age and BMI. In these data, women have a somewhat higher median CRP (2.16 versus 1.48 mg/L). This is a crude difference that has not yet been adjusted for BMI.
+
+
+## 2.3 Distribution of CRP and cotinine: why log?
+
+```{r p2-distributions}
+long <- bind_rows(
+  d |> transmute(value = LBXHSCRP, panel = "hs-CRP (mg/L)"),
+  d |> transmute(value = log_crp,  panel = "log hs-CRP"),
+  d |> transmute(value = LBXCOT,   panel = "cotinine (ng/mL)"),
+  d |> transmute(value = log_cot,  panel = "log cotinine")) |>
+  mutate(panel = factor(panel, levels = c("hs-CRP (mg/L)", "log hs-CRP",
+                                          "cotinine (ng/mL)", "log cotinine")))
+p_dist <- ggplot(long, aes(value)) +
+  geom_histogram(bins = 40, fill = "grey60", colour = "white") +
+  facet_wrap(~ panel, scales = "free", ncol = 2) +
+  labs(x = NULL, y = "number of participants") +
+  theme_minimal(base_size = 12)
+p_dist
+ggsave("out/fig4_distributions.png", p_dist, width = 8, height = 5, dpi = 150, bg = "white")
+```
+- hs-CRP and cotinine are highly right-skewed: most participants have low values and a few have extremely high values. Linear regression assumes normally distributed residuals; with raw CRP, the few extreme values would dominate the model.
+- After log transformation, log hs-CRP is nearly symmetric. Log cotinine has two peaks: non-smokers (below the detection limit) and smokers. This is not a problem for the model, because predictors need not be normally distributed, but cotinine here mainly distinguishes two groups.
+- A consequence for interpretation: the model describes percentage (multiplicative) changes in CRP, not absolute ones (see 2.5).
+
+
+## 2.4 The model
+
+`bmi * sex` contains the main effects and the interaction `bmi:sexfemale`. `bmi` is the slope in men (reference) and `bmi + bmi:sexfemale` the slope in women. The F-test compares the models with and without interaction.
+
+```{r p2-model}
+model <- lm(log_crp ~ bmi * sex + age + log_cot, data = d)
+summary(model)
+ci <- confint(model)
+tab <- tibble(term = names(coef(model)), estimate = coef(model),
+              ci_lower = ci[, 1], ci_upper = ci[, 2],
+              p = summary(model)$coefficients[, 4])
+tab
+write_csv(tab, "out/part2_model.csv")
+
+model0 <- lm(log_crp ~ bmi + sex + age + log_cot, data = d)
+anova(model0, model)
+```
+- BMI is strongly associated with log hs-CRP (0.071 per BMI unit, p < 0.001), also after adjustment for age, cotinine and sex. We reject H0 for the association.
+- Age and cotinine are also significant: older participants and participants with more cotinine (more tobacco exposure) have higher CRP on average. The adjustment is therefore relevant.
+- The BMI × sex interaction is positive and significant (0.0103; p = 0.006): the BMI slope is larger in women than in men. The F-test gives the same p-value (it is the same test: an F with 1 degree of freedom is the square of t).
+- The term "sex (female)" (−0.078) is the difference between women and men at BMI = 0. This is not a realistic value, so the term has no meaning on its own; it is only needed to place the line for women at the correct level.
+- The model explains 27% of the variation in log hs-CRP (R² = 0.27). BMI is therefore important, but most of the variation in CRP remains unexplained (disease, inflammation, genetics, etc.).
+- Per unit increase on the natural log scale, i.e. a factor e ≈ 2.7 more cotinine, log CRP rises by 0.030, which corresponds to ≈ +2% CRP per doubling of cotinine.
+
+
+## 2.5 BMI slope by sex
+
+The standard error of the slope in women (a sum of two coefficients) requires the covariance: sqrt(Var(b1) + Var(b3) + 2·Cov(b1, b3)). `exp(slope)` converts the slope into a multiplicative factor on CRP.
+
+```{r p2-slopes}
+b <- coef(model); V <- vcov(model)
+slope_male   <- b["bmi"]
+se_male      <- sqrt(V["bmi", "bmi"])
+slope_female <- b["bmi"] + b["bmi:sexfemale"]
+se_female    <- sqrt(V["bmi", "bmi"] + V["bmi:sexfemale", "bmi:sexfemale"] + 2 * V["bmi", "bmi:sexfemale"])
+
+slopes <- tibble(sex = c("male", "female"),
+                 slope = c(slope_male, slope_female),
+                 ci_lower = slope - 1.96 * c(se_male, se_female),
+                 ci_upper = slope + 1.96 * c(se_male, se_female)) |>
+  mutate(pct_per_bmi_unit   = 100 * (exp(slope) - 1),
+         pct_per_5_bmi_units = 100 * (exp(5 * slope) - 1))
+slopes
+write_csv(slopes, "out/part2_slopes.csv")
+```
+- In men, CRP rises on average by 7.4% per BMI unit, in women by 8.5%. An increase of 5 BMI units (e.g. from 25 to 30) corresponds to about 43% higher CRP in men and 50% in women.
+- The difference between the sexes is small (about 1 percentage point per BMI unit). It is statistically detectable because of the large sample, but the confidence intervals almost touch; formulations such as "much stronger in women" should therefore be avoided.
+
+
+## 2.6 Checking assumptions
+
+Diagnostic plots (residuals, Q-Q, scale-location, Cook's distance), linearity (quadratic BMI term), collinearity, homoscedasticity (Breusch–Pagan) and robust standard errors (HC3).
+
+```{r p2-diagnostics, fig.width = 8, fig.height = 7}
+par(mfrow = c(2, 2))
+plot(model, which = 1:4)
+par(mfrow = c(1, 1))
+png("out/fig4_diagnostics.png", width = 1400, height = 1100, res = 150)
+par(mfrow = c(2, 2)); plot(model, which = 1:4); dev.off()
+
+max(cooks.distance(model))
+```
+
+```{r p2-assumptions}
+model_quad <- lm(log_crp ~ bmi * sex + I(bmi^2) + age + log_cot, data = d)
+anova(model, model_quad)
+coef(model_quad)["I(bmi^2)"]
+
+cor(d |> select(bmi, age, log_cot))
+
+lmtest::bptest(model)
+lmtest::coeftest(model, vcov = sandwich::vcovHC(model, type = "HC3"))
+```
+- Normality (Q-Q plot): the residuals follow the straight line well, except in the upper tail, where a few participants with very high CRP deviate. With 5,665 participants, this is harmless for the estimation of the coefficients.
+- Influential points (Cook's distance): the largest value is 0.022, far below 1. No single participant strongly influences the model.
+- Collinearity: the largest correlation between predictors is −0.16 (age and cotinine). No problem.
+- Constant variance: the Breusch–Pagan test is significant (p = 0.003): the spread is not entirely constant (residuals are somewhat smaller at higher predicted values). With robust standard errors, the interaction remains significant (p = 0.013), with slightly wider uncertainty. The conclusion therefore does not change.
+- Linearity: the quadratic term is highly significant (F = 90.7; p < 0.001). The association between BMI and log CRP is not perfectly linear: the curve flattens at high BMI (the quadratic coefficient is negative). A straight line is a good first approximation, but it underestimates the slope at low BMI and overestimates it at very high BMI. We report this as a limitation and also test the interaction in a model with a quadratic term (see 2.7).
+- Independence: NHANES samples participants from households and geographic clusters; participants within the same cluster may resemble each other. Ordinary regression does not account for this (see the limitations in 2.9).
+
+
+## 2.7 Sensitivity analyses
+
+Each analysis makes one change relative to the main model, always keeping the interaction term: without CRP > 10 mg/L (possible acute inflammation; note that this selects on the outcome), with a quadratic term, with NHANES weights (approximate p-values), without cotinine, without pregnant women and adjusted for race/ethnicity.
+
+```{r p2-sensitivity}
+extract <- function(m, name) {
+  s <- summary(m)$coefficients["bmi:sexfemale", ]
+  tibble(analysis = name, n = nobs(m), interaction = s[1], se = s[2], p = s[4])
+}
+m_no_acute       <- lm(log_crp ~ bmi * sex + age + log_cot, data = filter(d, LBXHSCRP <= 10))
+m_weighted       <- lm(log_crp ~ bmi * sex + age + log_cot, data = d, weights = WTPH2YR_HSCRP_L)
+m_no_cot         <- lm(log_crp ~ bmi * sex + age, data = d)
+m_not_pregnant   <- lm(log_crp ~ bmi * sex + age + log_cot,
+                       data = filter(d, is.na(RIDEXPRG) | RIDEXPRG != 1))
+m_race           <- lm(log_crp ~ bmi * sex + age + log_cot + factor(RIDRETH3), data = d)
+m_quad_no_acute  <- lm(log_crp ~ bmi * sex + I(bmi^2) + age + log_cot, data = filter(d, LBXHSCRP <= 10))
+
+sensitivity <- bind_rows(
+  extract(model,           "Main model (linear)"),
+  extract(model_quad,      "With BMI^2 term"),
+  extract(m_no_acute,      "Without CRP > 10 mg/L"),
+  extract(m_quad_no_acute, "Without CRP > 10 mg/L, with BMI^2"),
+  extract(m_weighted,      "Weighted (WTPH2YR_HSCRP_L)"),
+  extract(m_no_cot,        "Without cotinine"),
+  extract(m_not_pregnant,  "Without pregnant women"),
+  extract(m_race,          "Adjusted for race/ethnicity"))
+sensitivity
+write_csv(sensitivity, "out/part2_sensitivity.csv")
+
+# BMI slope without CRP > 10 mg/L
+b_acute <- coef(m_no_acute)
+b_acute["bmi"]                                 # men
+b_acute["bmi"] + b_acute["bmi:sexfemale"]      # women
+```
+- The association between BMI and CRP is robust: without CRP > 10, the BMI slope is still 0.065 in men (p < 0.001).
+- The interaction is much less robust. It is positive in all analyses (between 0.005 and 0.014), but the p-value ranges from 0.0002 to 0.17. Without the 403 participants with CRP > 10, significance disappears in the linear model (p = 0.17) and becomes borderline in the model with a quadratic term (p = 0.038). Part of the sex difference therefore appears to be related to participants with very high CRP values (possibly acute inflammation or hormonal factors such as oral contraception and hormone therapy, which are not adjusted for here).
+- Weights and omitting cotinine barely change the interaction.
+- Pregnancy raises both CRP and BMI and occurs only in women, so it could influence the sex difference. Parts 3 and 4 exclude pregnant women; in the main model of Part 2 they are retained. Without the 36 pregnant women (n = 5,629), the BMI × sex interaction remained virtually unchanged (0.0106 versus 0.0103 in the main model; p = 0.005). Including pregnant women therefore does not change the conclusion.
+- CRP and BMI both differ by race/ethnicity, which makes race/ethnicity a potential confounder. After adding race/ethnicity (RIDRETH3, as a categorical variable) to the model, the BMI × sex interaction remained unchanged (0.0103; p = 0.006). Race/ethnicity therefore does not explain the sex difference in the association between BMI and CRP.
+
+## 2.8 Visualisation
+
+Female − male difference in log hs-CRP at BMI 18, 30 and 40, with 95% CI, and the BMI at which the lines cross.
+
+```{r p2-difference}
+bmi_values <- c(18, 30, 40)
+difference    <- unname(b["sexfemale"] + b["bmi:sexfemale"] * bmi_values)
+se_difference <- sqrt(V["sexfemale", "sexfemale"] + bmi_values^2 * V["bmi:sexfemale", "bmi:sexfemale"] +
+                        2 * bmi_values * V["sexfemale", "bmi:sexfemale"])
+difference_table <- tibble(bmi = bmi_values, difference = difference,
+                           ci_lower = difference - 1.96 * se_difference,
+                           ci_upper = difference + 1.96 * se_difference,
+                           factor   = exp(difference))
+difference_table
+write_csv(difference_table, "out/part2_sex_difference.csv")
+-1 * b["sexfemale"] / b["bmi:sexfemale"]
+```
+
+Figure 2.8a: the lines predicted by the main model (at mean age and mean log cotinine) with 95% band; the points are the measured values. Figure 2.8b: the BMI slope by sex.
+
+```{r p2-figures, fig.width = 7, fig.height = 5}
+new <- d |>
+  group_by(sex) |>
+  reframe(bmi = seq(min(bmi), max(bmi), length.out = 100)) |>
+  mutate(age = mean(d$age), log_cot = mean(d$log_cot))
+pred <- predict(model, newdata = new, se.fit = TRUE)
+new <- new |>
+  mutate(fit   = pred$fit,
+         lower = fit - 1.96 * pred$se.fit,
+         upper = fit + 1.96 * pred$se.fit)
+
+p_main <- ggplot() +
+  geom_point(data = d, aes(bmi, log_crp, colour = sex), alpha = 0.12, size = 0.8) +
+  geom_ribbon(data = new, aes(bmi, ymin = lower, ymax = upper, fill = sex), alpha = 0.3) +
+  geom_line(data = new, aes(bmi, fit, colour = sex), linewidth = 1.2) +
+  scale_colour_manual(values = col_sex, name = NULL) +
+  scale_fill_manual(values = col_sex, name = NULL) +
+  labs(x = "BMI (kg/m2)", y = "log hs-CRP") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+p_main
+ggsave("out/fig4_bmi_crp.png", p_main, width = 7, height = 5, dpi = 150, bg = "white")
+
+p_slope <- ggplot(slopes, aes(slope, sex, colour = sex)) +
+  geom_pointrange(aes(xmin = ci_lower, xmax = ci_upper), size = 0.8) +
+  scale_colour_manual(values = col_sex, guide = "none") +
+  labs(x = "increase in log hs-CRP per BMI unit (95% CI)", y = NULL) +
+  theme_minimal(base_size = 12)
+p_slope
+ggsave("out/fig4_slopes.png", p_slope, width = 6, height = 2.6, dpi = 150, bg = "white")
+```
+- Figure 2.8a: in both sexes, log CRP clearly increases with BMI. Across the whole measured BMI range, the line for women lies above that for men, and the difference grows with BMI: according to the model, about 0.11 on the log scale at BMI 18 (95% CI 0.01 to 0.21), 0.23 at BMI 30 (0.18 to 0.28) and 0.34 at BMI 40 (0.24 to 0.43). This corresponds to about 11%, 26% and 40% higher CRP in women than in men with the same BMI, age and cotinine. The lines only cross at a BMI of about 7.6, far outside the measured range. At low BMI, the difference is small and the bands almost overlap.
+- The point cloud is wide: BMI explains only part of the variation (R² = 0.27). Differences between individuals are much larger than the difference between the lines for men and women.
+- Figure 2.8b: the intervals for men (0.065–0.077) and women (0.077–0.086) lie close together and barely touch, which fits a small but detectable difference in the main model.
+
+## 2.9 Conclusion and limitations
+**Conclusion**
+
+- Association: in adults, higher BMI is strongly associated with higher hs-CRP, independently of age, cotinine and sex. CRP rises by about 7% (men) to 8.5% (women) per BMI unit. We reject H0 for the association, and this result is robust in all sensitivity analyses.
+- Interaction: the BMI slope is somewhat larger in women than in men (0.082 versus 0.071; interaction 0.010; p = 0.006). This difference is small and less robust: it disappears in the linear model when participants with CRP > 10 mg/L are excluded (p = 0.17) and remains borderline with a quadratic term (p = 0.038). We cautiously conclude that there is evidence for a stronger association in women, but not strong evidence.
+
+**Limitations**
+
+- Association, not causation. The design is cross-sectional: we cannot claim that BMI raises CRP. Inflammation may also influence weight, and other factors (disease, medication, diet, sleep) are not adjusted for.
+- Non-linear association. A straight line is an approximation; the curve flattens at high BMI.
+- No sampling design. NHANES is a complex sample (strata, clusters, weights). We used ordinary regression; an analysis with the survey package would estimate standard errors more accurately and allow generalisation to the US population.
+- Cotinine is an indirect measure of smoking, and 39% of the values lie below the detection limit. Hormone use, infections and inflammatory diseases are not adjusted for.
+- Complete-case analysis: 5,665 of 8,153 adults. If the missing measurements are not random, this may introduce bias.
+- Multiple analyses. The sensitivity analyses are intended to assess robustness, not to select the most favourable p-value; the main model was specified in advance at the start of Part 2.
+
+
+
+# Part 3: multiple testing
+
+**Research question:** which laboratory features differ between adults with and without obesity, after adjustment for age and sex?
+
+- H0 (per feature): after adjustment for age and sex, the mean of the feature is equal in participants with and without obesity (coefficient `obeseobese` = 0).
+- H1 (per feature): the mean differs (two-sided test). We mainly expect differences in markers of inflammation (e.g. higher CRP), lipids (lower HDL, higher triglycerides), liver function (higher ALT, GGT) and glucose regulation (higher HbA1c).
+
+**Contrast:** obesity (BMI ≥ 30) versus no obesity. **Model per feature:** `feature ~ obese + age + sex`, followed by correction for multiple testing (Bonferroni and Benjamini–Hochberg). We use the non-imputed data from Part 1 and take BMI, age and pregnancy in real units from the raw data.
+
+## 3.1 Data and participants
+
+Adults with BMI, not pregnant.
+
+```{r p3-participants}
+clean    <- read_csv("out/nhanes_clean_not_imputed.csv", guess_max = 20000)
+raw      <- read_csv(data_file, guess_max = 20000)
+codebook <- read_csv(cb_file, locale = locale(encoding = "latin1"))
+
+labels <- raw |> select(SEQN, bmi = BMXBMI, age = RIDAGEYR, pregnant = RIDEXPRG)
+
+dat <- clean |>
+  left_join(labels, by = "SEQN") |>
+  filter(age >= 18, !is.na(bmi), is.na(pregnant) | pregnant != 1) |>
+  mutate(obese = factor(if_else(bmi >= 30, "obese", "non-obese"), levels = c("non-obese", "obese")),
+         sex   = factor(RIAGENDR, levels = c(1, 2), labels = c("male", "female")))
+
+adults <- labels |> filter(SEQN %in% clean$SEQN, age >= 18)   # adults in the dataset from Part 1
+selection <- tibble(step = c("Participants in the preprocessed dataset (Part 1)",
+                             "Adults (>= 18 years)", "BMI measured", "Not pregnant"),
+                    n = c(nrow(clean), nrow(adults), sum(!is.na(adults$bmi)), nrow(dat)))
+selection
+write_csv(selection, "out/part3_selection.csv")
+table(dat$obese)
+table(dat$obese, dat$sex)
+```
+- The 7,230 participants are those from Part 1. That dataset also contains children, so here we filter on adults.
+- 5,850 adults remain: 2,362 with obesity (40%) and 3,488 without. Both groups contain many men and women and are large enough for a reliable test per feature.
+- For this analysis, BMI was dichotomised into obese (BMI ≥ 30) and non-obese (BMI < 30), the clinical WHO threshold. This loses information compared with BMI as a continuous variable, but makes the results easier to interpret and links to Part 4. The continuous association between BMI and CRP was studied in Part 2.
+
+
+## 3.2 Which features do we test?
+
+Only continuous laboratory features: body measurements are excluded (they determine BMI, which would be circular reasoning), and fasting time is not a biomarker. Next, a **label-independent filter**: at least half of the participants have a value and at most half of the values are identical.
+
+```{r p3-features}
+n_unique <- sapply(clean, n_distinct, na.rm = TRUE)
+num_vars <- setdiff(names(clean)[n_unique > 12 & sapply(clean, is.numeric)],
+                    c("SEQN", "WTMEC2YR", "SDMVSTRA", "SDMVPSU"))
+lab_vars <- codebook |> filter(variable %in% num_vars, component == "Laboratory") |> pull(variable)
+lab_vars <- setdiff(lab_vars, c("PHAFSTHR", "PHAFSTMN"))
+length(lab_vars)
+
+# label-independent filter
+n_values       <- colSums(!is.na(dat[lab_vars]))
+share_identical <- sapply(dat[lab_vars], function(v) { t <- table(v[!is.na(v)]); max(t) / sum(t) })
+filter_table <- tibble(variable = lab_vars, n = n_values, share_identical = share_identical) |>
+  mutate(kept = n >= 0.5 * nrow(dat) & share_identical <= 0.5)
+filter_table |> filter(!kept)
+test_vars <- filter_table |> filter(kept) |> pull(variable)
+length(test_vars)
+c("LBXSGL", "LBXSIR") %in% test_vars   # glucose and iron (conventional units) are tested
+
+# check for (near-)duplicated features
+cm <- cor(dat[test_vars], use = "pairwise.complete.obs")
+cm[lower.tri(cm, diag = TRUE)] <- NA
+pairs <- which(abs(cm) > 0.995, arr.ind = TRUE)
+tibble(feature_1 = rownames(cm)[pairs[, 1]], feature_2 = colnames(cm)[pairs[, 2]], r = round(cm[pairs], 3))
+```
+- Of the 110 laboratory features, the filter removes only LBXNRBC (nucleated red blood cells: 51% of the values are identical, because they are almost always 0). 109 features remain to be tested, well above the minimum of 20.
+- Glucose (LBXSGL) and iron (LBXSIR) are included in the analysis. Their rounded SI variants were already removed in Part 1 (b3), so they are not counted twice. The check for (near-)duplicated features (|r| > 0.995) finds no remaining pairs.
+
+
+## 3.3 One test per feature
+
+A linear model per feature; we keep the term `obeseobese` (difference obese − non-obese, in standard deviations) with its CI and p-value. `range(results$n)` shows how many participants each test uses.
+
+```{r p3-tests}
+test_feature <- function(v) {
+  fit <- lm(dat[[v]] ~ obese + age + sex, data = dat)
+  s  <- summary(fit)$coefficients["obeseobese", ]
+  ci <- confint(fit)["obeseobese", ]
+  tibble(variable = v, n = nobs(fit), effect = s[1], se = s[2],
+         ci_lower = ci[1], ci_upper = ci[2], p = s[4])
+}
+results <- map_dfr(test_vars, test_feature)
+range(results$n)
+```
+- Because the features are standardised (mean 0 and standard deviation 1), the effect is the difference between obese and non-obese participants in standard deviations. This makes all features comparable, regardless of their unit (mg/dL, U/mL, etc.). An effect of 0.5 means that people with obesity are on average half a standard deviation higher.
+- For features that were log-transformed in Part 1 (log10, for skewed distributions), the effect is a difference on the log scale. The direction (higher or lower) can still be read directly.
+- Each test uses between 5,511 and 5,849 participants.
+- A linear model is estimated per feature. With about 5,800 participants, the p-values are robust to non-normal residuals (central limit theorem); moreover, the log transformation of skewed laboratory values limits unequal spread. Heteroscedasticity can, however, bias the standard errors; this was not checked per feature.
+
+
+## 3.4 Correction for multiple testing
+
+Bonferroni controls the probability of at least one false positive (FWER); Benjamini–Hochberg controls the proportion of false positives among the hits (FDR). Our main result is BH (q < 0.05).
+
+```{r p3-correction}
+results <- results |>
+  mutate(p_bonferroni = p.adjust(p, method = "bonferroni"),
+         q_bh         = p.adjust(p, method = "BH")) |>
+  left_join(codebook |> select(variable, label), by = "variable") |>
+  arrange(p)
+
+counts <- tibble(method = c("uncorrected (p < 0.05)", "Bonferroni (< 0.05)", "Benjamini-Hochberg (q < 0.05)"),
+                 n      = c(sum(results$p < 0.05), sum(results$p_bonferroni < 0.05), sum(results$q_bh < 0.05)))
+counts
+nrow(results)
+write_csv(results, "out/part3_results.csv")
+write_csv(counts, "out/part3_counts.csv")
+
+results |> select(variable, label, effect, q_bh) |> head(15)
+```
+
+
+Sex hormones: here, the obesity effect is an average over men and women.
+
+```{r p3-hormones}
+hormones <- c("LBXTST", "LBXSHBG", "LBXEST", "LBXESO")   # testosterone, SHBG, oestradiol, oestrone
+results |> filter(variable %in% hormones) |>
+  select(variable, label, effect, ci_lower, ci_upper, q_bh)
+```
+- Sex enters the model only as an adjustment, so the obesity effect is an average over men and women. For hormones that differ strongly between the sexes, this may hide the association within each sex. SHBG is clearly lower in obesity (−0.53 SD, 95% CI −0.57 to −0.48; q = 3e-119), and oestrone (+0.16 SD, 95% CI 0.12 to 0.19; q = 5e-19) and oestradiol (+0.13 SD, 95% CI 0.09 to 0.17; q = 2e-9) are higher. Testosterone is significant, but with a very small effect (−0.08 SD, 95% CI −0.10 to −0.07; q = 4e-19). This small effect may have two causes. First, if testosterone is associated with obesity in opposite directions in men and women, the pooled model averages these effects out. Second, the standard deviation of testosterone is largely determined by the difference between men and women, so a difference within one sex appears small in SD units. A model with an obesity × sex interaction, or separate analyses by sex, could examine this.
+
+
+Number of hits per effect-size class, and why BH yields as many hits as p < 0.05 here: BH keeps the k smallest p-values as long as p(k) ≤ 0.05 · k / m.
+
+```{r p3-classes}
+results |> filter(q_bh < 0.05) |>
+  mutate(class = cut(abs(effect), c(0, 0.1, 0.2, Inf), right = FALSE)) |> count(class)
+
+p_sorted <- sort(results$p); m <- length(p_sorted)
+k_bh <- max(which(p_sorted <= 0.05 * seq_along(p_sorted) / m))
+tibble(rank = (k_bh - 2):(k_bh + 3), p = p_sorted[(k_bh - 2):(k_bh + 3)],
+       threshold = 0.05 * ((k_bh - 2):(k_bh + 3)) / m)
+sum(results$p > 0.05 / m & results$p < 0.05)
+```
+- 88 of the 109 features (81%) are significant after BH correction (q < 0.05). With Bonferroni, 75 are.
+- Why BH yields as many hits as p < 0.05 (88): BH retains the k smallest p-values as long as p(k) ≤ 0.05 × k / 109. The 88th p-value (0.0250) lies below its threshold (0.0404), so all 88 are retained. The 89th p-value is 0.0513, already above 0.05. No p-value lies between 0.0250 and 0.0513: the p-values fall into two distinct groups, with few features in the borderline region around 0.05. This is a property of these data; BH never yields more hits than p < 0.05.
+- Why Bonferroni yields 75: Bonferroni requires p < 0.05/109 (about 4.6e-4). Thirteen features have a p-value between this threshold and 0.05. They explain the difference between 88 and 75.
+- The large number of hits results from the large sample (each test uses between 5,511 and 5,849 participants), which makes even a small difference significant. We therefore also consider the size of the effect (see 3.6): significant is not the same as relevant.
+- The top 15 is biologically plausible: inflammation (higher CRP, white blood cells and neutrophils, lower albumin), lipids (lower HDL, higher triglycerides), liver (higher GGT and ALT), higher uric acid and HbA1c, and lower SHBG. These are known patterns in overweight; the explanation per feature was not tested here, only the association.
+- At FDR = 5%, we expect at most about 4 to 5 of the 88 hits to be false positives (5% of 88 is 4.4, on average over repeated studies). We do not know which ones. BH assumes that the tests are not negatively dependent; laboratory values are often positively correlated, which is not a problem for BH.
+
+
+## 3.5 Figure: histogram of the p-values
+
+Without true differences, the p-values would be uniformly distributed; a peak at 0 indicates many true differences.
+
+```{r p3-phist, fig.width = 6, fig.height = 4}
+p_hist <- ggplot(results, aes(p)) +
+  geom_histogram(breaks = seq(0, 1, 0.05), fill = "grey60", colour = "white") +
+  labs(x = "p-value", y = "number of features") +
+  theme_minimal(base_size = 12)
+p_hist
+ggsave("out/fig5_pvalues.png", p_hist, width = 6, height = 4, dpi = 150, bg = "white")
+```
+- If there were no differences at all, the p-values would be spread uniformly between 0 and 1. Here, almost all lie in the first bin (88 of the 109 have p < 0.05): many features truly differ between the groups. The remaining p-values are spread out, as expected for features without an association.
+- The figure is a check: an odd pattern (e.g. a peak at 1) would indicate an error in the analysis.
+
+
+## 3.6 Figure: volcano plot
+
+Effect size (x) against −log10(p) (y). Coloured: q < 0.05 and a difference of at least 0.2 SD. The horizontal line marks the p-value below which q < 0.05; the vertical lines lie at ±0.2 SD.
+
+```{r p3-volcano, fig.width = 8, fig.height = 5.5}
+effect_threshold <- 0.2
+volcano <- results |>
+  mutate(group = case_when(q_bh < 0.05 & effect >  effect_threshold ~ "higher in obesity",
+                           q_bh < 0.05 & effect < -effect_threshold ~ "lower in obesity",
+                           TRUE ~ "not significant or small effect"))
+colours <- c("higher in obesity" = "#D55E00", "lower in obesity" = "#0072B2",
+             "not significant or small effect" = "grey70")
+p_volcano <- ggplot(volcano, aes(effect, -log10(p), colour = group)) +
+  geom_point(size = 1.8) +
+  geom_hline(yintercept = -log10(max(volcano$p[volcano$q_bh < 0.05])), linetype = "dashed", colour = "grey40") +
+  geom_vline(xintercept = c(-effect_threshold, effect_threshold), linetype = "dotted", colour = "grey40") +
+  ggrepel::geom_text_repel(data = head(volcano, 12), aes(label = variable), size = 3,
+                           max.overlaps = Inf, show.legend = FALSE) +
+  scale_colour_manual(values = colours, name = NULL) +
+  labs(x = "difference obese - non-obese (in SD, adjusted for age and sex)",
+       y = "-log10(p-value)") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+p_volcano
+ggsave("out/fig5_volcano.png", p_volcano, width = 8, height = 5.5, dpi = 150, bg = "white")
+table(volcano$group)
+```
+- The plot has a U shape: the larger the difference, the smaller the p-value. At the top right, CRP stands out as by far the strongest (+0.76 SD). On the left lie HDL, SHBG and albumin (lower in obesity).
+- 45 features are both statistically significant (q < 0.05) and relevantly large (≥ 0.2 SD): 26 higher and 19 lower in obesity. These are the features to focus on in the report.
+- The remaining 43 significant features lie between the dotted lines (effect below 0.2 SD): 24 with an effect of 0.1 to 0.2 SD and 19 below 0.1 SD. In total: 19 + 24 + 45 = 88 significant features. They are statistically detectable because of the large sample, but the differences are small. The 0.2 SD threshold is our own choice (a small to moderate difference) and may be chosen differently if justified.
+
+## 3.7 Figure: the 15 strongest differences
+
+The 15 features with the smallest p-values, with 95% CI.
+
+```{r p3-top15, fig.width = 7, fig.height = 5}
+top15 <- head(results, 15) |> mutate(variable = fct_reorder(variable, effect))
+p_top <- ggplot(top15, aes(effect, variable)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_pointrange(aes(xmin = ci_lower, xmax = ci_upper), colour = "#D55E00") +
+  labs(x = "difference obese - non-obese (SD, 95% CI)", y = NULL) +
+  theme_minimal(base_size = 12)
+p_top
+ggsave("out/fig5_top15.png", p_top, width = 7, height = 5, dpi = 150, bg = "white")
+```
+- No interval touches the zero line, and the intervals are narrow (about ±0.05 SD): the size of the differences is estimated fairly precisely, thanks to the large groups.
+- The direction is clear: inflammatory and liver markers, uric acid, triglycerides and HbA1c are higher, and HDL, SHBG and albumin are lower in obesity.
+
+
+## 3.8 Check against Part 2
+
+CRP should be higher in obesity. In real units: with a log10 model, `10^coef` gives the factor by which CRP is multiplied in obesity.
+```{r p3-crp}
+results |> filter(variable == "LBXHSCRP") |> select(variable, effect, ci_lower, ci_upper, p, q_bh)
+
+crp_raw <- raw |> select(SEQN, crp = LBXHSCRP)
+dat_crp <- dat |> select(SEQN, obese, age, sex) |> left_join(crp_raw, by = "SEQN")
+fit_crp <- lm(log10(crp) ~ obese + age + sex, data = dat_crp)
+10^coef(fit_crp)["obeseobese"]
+10^confint(fit_crp)["obeseobese", ]
+```
+- CRP is 0.76 standard deviations higher in obesity (95% CI 0.72 to 0.80; q = 4e-230). In real units, CRP in people with obesity is on average 2.6 times as high (95% CI 2.5 to 2.8) as in people without obesity, after adjustment for age and sex.
+- This confirms Part 2: BMI and hs-CRP are strongly associated. The parts thus build on one population and one story: Part 2 tests a single association in detail, and Part 3 places CRP in a broad laboratory profile in which CRP is the strongest feature.
+
+## 3.9 Conclusion and limitations
+
+**Conclusion**
+
+- Of the 109 laboratory features tested, 88 differ significantly between adults with and without obesity (BH, q < 0.05; Bonferroni: 75), after adjustment for age and sex.
+- 45 features also show a relevantly large difference (≥ 0.2 SD): 26 higher and 19 lower in obesity. The strongest are hs-CRP (+0.76 SD), HDL cholesterol (−0.57), SHBG (−0.53), uric acid (+0.53), albumin (−0.48) and triglycerides (+0.47).
+- The laboratory profile of obesity points to mild chronic inflammation (high CRP and white blood cells, low albumin), an unfavourable lipid profile (low HDL, high triglycerides), liver strain (high GGT and ALT), impaired glucose regulation (high HbA1c and glucose) and low SHBG, consistent with insulin resistance.
+- The CRP finding from Part 2 is confirmed (2.6 times higher in obesity).
+
+**Limitations**
+
+- Association, not causation. The design is cross-sectional; we do not know whether obesity changes the values or vice versa.
+- Obesity is defined by BMI. BMI does not distinguish fat from muscle mass, and the threshold of 30 is a convention.
+- Limited adjustment. We adjust for age and sex, but not for race/ethnicity, income, medication (statins, diabetes medication) or disease (diabetes, kidney disease). Part of the differences (HbA1c, triglycerides) may be due to diabetes or medication.
+- Many significant results with small effects. Because of the large sample, even small differences are significant: of the 88 significant features, 43 have an effect below 0.2 SD (19 of them below 0.1 SD). The 0.2 SD threshold for "relevant" is our own choice.
+- The standard deviations are those of the whole dataset from Part 1, including children, not of adults only. Ranking and direction remain valid, but the absolute numbers are relative to the whole dataset. For log-transformed features, the differences are on the log scale.
+- Dependent tests. Laboratory features are correlated (e.g. the two butyrylcholinesterase measurements). The 109 tests are therefore not independent, and the hits partly reflect the same biology, e.g. LBXBA and LBXCH. BH remains valid under positive dependence.
+- No sampling weights. NHANES is a complex sample; we used ordinary linear models. The results apply to this sample and not necessarily to the whole US population.
+- Model assumptions. Per feature, we use an ordinary linear model, which assumes approximately normal residuals with constant spread. These assumptions were not checked per feature. Thanks to the large sample (5,511 to 5,849 participants per test), the estimates and p-values are not very sensitive to non-normal residuals. Unequal spread can, however, bias the standard errors and hence the p-values; robust standard errors (as in Part 2) would address this. For features with many values at the detection limit (our filter allows up to 50% identical values), a linear model is moreover only an approximation.
+- Sex hormones. The obesity effect is an average over men and women; for testosterone and SHBG, this may hide the association within each sex (see 3.4). In Part 4, we examine this with separate models by sex.
+- Linear adjustment for age. Age enters the model as a straight line. However, many laboratory values change non-linearly with age (e.g. sex hormones around menopause or kidney function in older adults), and obesity is not evenly distributed across ages. A linear adjustment may therefore not remove the full age effect, so part of the difference between obese and non-obese participants may still be explained by age. The age effect may also differ between men and women, which the model does not allow. A more flexible adjustment, such as a spline for age and an age × sex interaction, would show whether the results are sensitive to this.
+
+# Session information
+
+For reproducibility: R version and package versions.
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,7 @@
+step,n_variables,n_participants
+start,486,11933
+examined participants only,486,8860
+"constant, ID/weight and flag variables removed",331,8860
+variables with > 40% NA removed,203,8860
+numerical features after filtering (b),131,8860
+participants with > 50% NA in features removed,131,7230

@@ -1,0 +1,4 @@
+method,n
+uncorrected (p < 0.05),88
+Bonferroni (< 0.05),75
+Benjamini-Hochberg (q < 0.05),88

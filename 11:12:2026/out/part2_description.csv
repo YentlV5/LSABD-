@@ -1,0 +1,3 @@
+sex,n,age_median,bmi_median,bmi_Q1,bmi_Q3,crp_median,crp_Q1,crp_Q3,cotinine_median,obese_pct
+male,2576,57,27.9,24.7,32.4,1.4849999999999999,0.73,3.33,0.02,37.65527950310559
+female,3089,55,28.6,24.3,34.5,2.16,0.87,4.84,0.014,42.69990288119133
