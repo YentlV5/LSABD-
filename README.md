@@ -5,7 +5,7 @@
 Course: Large Scale Analysis of Biomedical Data (Ghent University, 2026–2027)
 Authors: Yoni Watté, Yentl Vanhoeijen, Robbe Huys, Anke Gosseye
 
-This repository contains the annotated code and results of our group project on the NHANES August 2021–August 2023 cycle (11,933 participants, 486 variables):
+This repository contains the report, the annotated code and the results of our group project on the NHANES August 2021–August 2023 cycle (11,933 participants, 486 variables):
 
 | Part | Question | Where |
 |---|---|---|
@@ -14,12 +14,15 @@ This repository contains the annotated code and results of our group project on 
 | 3 | Which of 109 laboratory features differ between adults with and without obesity? (feature-wise linear models, Benjamini–Hochberg and Bonferroni correction) | `LSABD_NHANES_analysis.Rmd` |
 | 4 | Can the laboratory profile predict obesity? (logistic regression, random forest, gradient boosting, neural network; cross-validation and a held-out test set) | `notebook/Part4_machine_learning.ipynb` |
 
+The results of all four parts are summarised in the report `LSABD_report_group11.docx`.
+
 ## Folder structure
 
 ```
 LSABD-/
 ├── README.md
 └── final_versions/
+    ├── LSABD_report_group11.docx     # final report (max. 5 pages + references)
     ├── LSABD_NHANES_analysis.Rmd     # Parts 1–3: annotated R Markdown (code + explanation)
     ├── LSABD_NHANES_analysis.html    # knitted version of the .Rmd, with all output and figures
     ├── data/                         # NHANES data and codebook (input, not included, see below)
@@ -27,6 +30,16 @@ LSABD-/
     └── notebook/
         └── Part4_machine_learning.ipynb   # Part 4: annotated Jupyter notebook
 ```
+
+## Report
+
+`final_versions/LSABD_report_group11.docx` contains the introduction, methods, results, discussion and conclusion of the project. All numbers and figures in the report are produced by the code in this repository:
+
+- Figure 1: PCA coloured by age (Part 1) and hs-CRP versus BMI by sex (Part 2), from `LSABD_NHANES_analysis.Rmd`
+- Figure 2: volcano plot (Part 3), from `LSABD_NHANES_analysis.Rmd`
+- Figure 3: model comparison, ROC curve on the test set and permutation importance (Part 4), from the last section of `Part4_machine_learning.ipynb` (`out/fig_report_part4.png`)
+
+To view the results without running anything, open `LSABD_NHANES_analysis.html` in a browser (Parts 1–3) and `Part4_machine_learning.ipynb` on GitHub (Part 4); both show the code with its output.
 
 ## Data
 
@@ -57,7 +70,7 @@ The analysis must be run **in this order**, because Part 4 uses files that Parts
   install.packages(c("tidyverse", "pheatmap", "cluster", "Rtsne", "ggrepel", "lmtest", "sandwich"))
   install.packages("BiocManager"); BiocManager::install("impute")
   ```
-- **Python 3** with numpy, pandas, matplotlib, seaborn and scikit-learn:
+- **Python 3** with numpy, pandas, matplotlib, seaborn and scikit-learn (version 1.0.2 was used for the report):
   ```bash
   pip install numpy pandas matplotlib seaborn scikit-learn
   ```
