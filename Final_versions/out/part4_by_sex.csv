@@ -1,0 +1,3 @@
+sex,n,AUC separate model,AUC pooled model
+men,1903,0.845,0.851
+women,2192,0.865,0.863

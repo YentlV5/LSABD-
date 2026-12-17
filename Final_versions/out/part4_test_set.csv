@@ -1,0 +1,8 @@
+,value
+AUC,0.861
+accuracy,0.782
+recall (sensitivity),0.676
+specificity,0.854
+precision,0.758
+F1,0.714
+baseline: proportion non-obese,0.596

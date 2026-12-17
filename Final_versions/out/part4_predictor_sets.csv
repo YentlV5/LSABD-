@@ -1,0 +1,4 @@
+predictors,best C,AUC cross-validation
+age and sex only,0.0031622776601683794,0.526
+laboratory features only,0.1,0.859
+laboratory + age + sex,0.1,0.859

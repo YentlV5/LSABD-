@@ -594,7 +594,7 @@ pc_plot <- function(var, title) {
     theme_minimal(base_size = 13)
 }
 p_sex    <- pc_plot("sex", "biology: sex")
-p_age    <- pc_plot("age_group", "biology: age")
+p_age    <- pc_plot("age_group", NULL) + labs(color = "age (years)")
 p_period <- pc_plot("period", "technical: period")
 p_arm    <- pc_plot("arm", "technical: blood-pressure arm")
 p_nimp   <- ggplot(scores, aes(PC1, PC2, color = n_imputed)) + geom_point(alpha = 0.4, size = 0.8) +
@@ -603,7 +603,7 @@ p_nimp   <- ggplot(scores, aes(PC1, PC2, color = n_imputed)) + geom_point(alpha 
 p_sex; p_age; p_period; p_arm; p_nimp
 
 ggsave("out/fig3_pca_sex.png",      p_sex,    width = 6, height = 5, bg = "white")
-ggsave("out/fig3_pca_age.png",      p_age,    width = 6, height = 5, bg = "white")
+ggsave("out/fig3_pca_age.png",      p_age,    width = 6, height = 5, dpi = 300, bg = "white")
 ggsave("out/fig3_pca_period.png",   p_period, width = 6, height = 5, bg = "white")
 ggsave("out/fig3_pca_arm.png",      p_arm,    width = 6, height = 5, bg = "white")
 ggsave("out/fig3_pca_nimputed.png", p_nimp,   width = 6, height = 5, bg = "white")
@@ -999,11 +999,11 @@ p_main <- ggplot() +
   geom_line(data = new, aes(bmi, fit, colour = sex), linewidth = 1.2) +
   scale_colour_manual(values = col_sex, name = NULL) +
   scale_fill_manual(values = col_sex, name = NULL) +
-  labs(x = "BMI (kg/m2)", y = "log hs-CRP") +
+  labs(x = "BMI (kg/m²)", y = "ln hs-CRP") +
   theme_minimal(base_size = 12) +
   theme(legend.position = "top")
 p_main
-ggsave("out/fig4_bmi_crp.png", p_main, width = 7, height = 5, dpi = 150, bg = "white")
+ggsave("out/fig4_bmi_crp.png", p_main, width = 7, height = 5, dpi = 300, bg = "white")
 
 p_slope <- ggplot(slopes, aes(slope, sex, colour = sex)) +
   geom_pointrange(aes(xmin = ci_lower, xmax = ci_upper), size = 0.8) +
@@ -1201,26 +1201,34 @@ Effect size (x) against −log10(p) (y). Coloured: q < 0.05 and a difference of 
 
 ```{r p3-volcano, fig.width = 8, fig.height = 5.5}
 effect_threshold <- 0.2
+short_names <- c(LBXHSCRP = "hs-CRP", LBXSHBG = "SHBG", LBDHDD = "HDL cholesterol",
+                 LBXSUA = "uric acid", LBXSAL = "albumin", LBXSTR = "triglycerides",
+                 LBXWBCSI = "leukocytes", LBXGH = "HbA1c", LBXSGTSI = "GGT",
+                 LBXSATSI = "ALT", LBXSASSI = "AST", LBXTST = "testosterone",
+                 LBXESO = "oestrone", LBXEST = "oestradiol",
+                 LBXBA = "BChE activity", LBXCH = "BChE concentration")
 volcano <- results |>
   mutate(group = case_when(q_bh < 0.05 & effect >  effect_threshold ~ "higher in obesity",
                            q_bh < 0.05 & effect < -effect_threshold ~ "lower in obesity",
-                           TRUE ~ "not significant or small effect"))
+                           TRUE ~ "not significant or small effect"),
+         name = coalesce(unname(short_names[variable]), variable))
 colours <- c("higher in obesity" = "#D55E00", "lower in obesity" = "#0072B2",
              "not significant or small effect" = "grey70")
 p_volcano <- ggplot(volcano, aes(effect, -log10(p), colour = group)) +
   geom_point(size = 1.8) +
   geom_hline(yintercept = -log10(max(volcano$p[volcano$q_bh < 0.05])), linetype = "dashed", colour = "grey40") +
   geom_vline(xintercept = c(-effect_threshold, effect_threshold), linetype = "dotted", colour = "grey40") +
-  ggrepel::geom_text_repel(data = head(volcano, 12), aes(label = variable), size = 3,
+  ggrepel::geom_text_repel(data = head(volcano, 12), aes(label = name), size = 3,
                            max.overlaps = Inf, show.legend = FALSE) +
   scale_colour_manual(values = colours, name = NULL) +
-  labs(x = "difference obese - non-obese (in SD, adjusted for age and sex)",
-       y = "-log10(p-value)") +
+  labs(x = "difference obese − non-obese (SD, adjusted for age and sex)",
+       y = expression(-log[10](italic(p)))) +
   theme_minimal(base_size = 12) +
   theme(legend.position = "top")
 p_volcano
-ggsave("out/fig5_volcano.png", p_volcano, width = 8, height = 5.5, dpi = 150, bg = "white")
+ggsave("out/fig5_volcano.png", p_volcano, width = 8, height = 5.5, dpi = 300, bg = "white")
 table(volcano$group)
+setdiff(head(volcano, 12)$variable, names(short_names))
 ```
 - The plot has a U shape: the larger the difference, the smaller the p-value. At the top right, CRP stands out as by far the strongest (+0.76 SD). On the left lie HDL, SHBG and albumin (lower in obesity).
 - 45 features are both statistically significant (q < 0.05) and relevantly large (≥ 0.2 SD): 26 higher and 19 lower in obesity. These are the features to focus on in the report.
